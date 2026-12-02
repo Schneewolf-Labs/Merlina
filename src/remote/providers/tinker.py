@@ -22,6 +22,17 @@ is the single place an SDK client gets created. It refuses unless live runs
 are enabled *and* ``TINKER_API_KEY`` is set, so no test and no default
 configuration can reach the paid API.
 
+Money: live runs fail closed on cost. The effective cap is the job's
+``remote.max_cost_usd``, else the server's ``TINKER_MAX_COST_USD``; with
+neither, or when the plan's upper-bound estimate exceeds it (or can't be
+computed), the run is refused before ``service_client()`` is called. The
+estimate is re-checked with Tinker's own token counts before the first
+step, and ``_train_loop`` keeps a running estimate (same price table and
+formula) that stops the run, state saved, before a step would pass the cap.
+These are list-price estimates; Tinker bills from its own meter.
+
+Data: a live run sends the tokenized training rows to Thinking Machines.
+
 SDK reference: https://tinker-docs.thinkingmachines.ai/ (DPO follows the
 tinker-cookbook recipe: reference logprobs from a sampling-client snapshot of
 the initial weights, loss via ``forward_backward_custom``).
@@ -89,8 +100,17 @@ class TinkerLiveDisabled(ProviderError):
     """A Tinker API call was attempted while live runs are disabled."""
 
 
+class TinkerCostCapExceeded(ProviderError):
+    """A live run was refused before any API call: no cost cap, no estimate, or over the cap."""
+
+
 class TinkerStopped(Exception):
-    """The user requested a stop; not an error."""
+    """The run stopped early without an error: a user stop request, or the
+    running cost guard (``reason`` then explains why; it lands on the job)."""
+
+    def __init__(self, reason: Optional[str] = None):
+        super().__init__(reason or "")
+        self.reason = reason
 
 
 def live_enabled(settings: Any = None) -> bool:
@@ -99,6 +119,59 @@ def live_enabled(settings: Any = None) -> bool:
         from config import settings as app_settings
         settings = app_settings
     return bool(getattr(settings, "tinker_live_enabled", False))
+
+
+def resolve_cost_cap(config: Any, settings: Any = None) -> Tuple[Optional[float], Optional[str]]:
+    """The effective spend cap for a Tinker run, and where it came from.
+
+    ``remote.max_cost_usd`` on the job wins; otherwise the server default
+    ``TINKER_MAX_COST_USD``. ``(None, None)`` means no cap, which live runs refuse.
+    """
+    job_cap = getattr(getattr(config, "remote", None), "max_cost_usd", None)
+    if job_cap is not None:
+        return float(job_cap), "job"
+    if settings is None:
+        from config import settings as app_settings
+        settings = app_settings
+    server_cap = getattr(settings, "tinker_max_cost_usd", None)
+    if server_cap is not None:
+        return float(server_cap), "server"
+    return None, None
+
+
+# Plans and running totals are rounded to 6 decimals; don't trip on that.
+_COST_EPSILON = 1e-6
+
+
+def format_usd(amount: float) -> str:
+    """Dollars for messages; small amounts keep enough digits to be distinguishable."""
+    return f"${amount:.2f}" if abs(amount) >= 1 else f"${amount:.4f}"
+
+
+def cost_cap_problem(plan: "TinkerPlan") -> Optional[str]:
+    """Why a live run with this plan must not start (None = within the cap).
+
+    Fails closed: no cap, no price, or no size estimate all refuse, because
+    then nothing bounds what the run could bill.
+    """
+    if plan.cost_cap_usd is None:
+        return ("Live Tinker runs need a cost cap: set remote.max_cost_usd on the job or "
+                "TINKER_MAX_COST_USD in the server's .env. Nothing was sent to Tinker.")
+    if plan.pricing is None:
+        return (f"No Tinker list price is known for '{plan.base_model}', so the "
+                f"{format_usd(plan.cost_cap_usd)} cost cap can't be enforced. Live run refused; "
+                "nothing was sent to Tinker.")
+    if plan.est_cost_usd_upper is None:
+        return ("The run's cost can't be estimated (the dataset couldn't be tokenized locally and "
+                "dataset.max_samples is unset), so the cost cap can't be checked. Set "
+                "dataset.max_samples for an upper bound, or make the base model's HuggingFace "
+                "tokenizer loadable. Nothing was sent to Tinker.")
+    if plan.est_cost_usd_upper > plan.cost_cap_usd + _COST_EPSILON:
+        return (f"Estimated cost up to {format_usd(plan.est_cost_usd_upper)} exceeds the "
+                f"{format_usd(plan.cost_cap_usd)} cost cap ({plan.cost_cap_source} setting). Raise "
+                "remote.max_cost_usd / TINKER_MAX_COST_USD, or shrink the run (max_samples, "
+                "num_epochs, max_length). Nothing was sent to Tinker.")
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -199,6 +272,9 @@ class TinkerPlan:
     pricing: Optional[Dict[str, Any]]
     est_cost_usd: Optional[float]
     est_cost_usd_upper: Optional[float]
+    cost_cap_usd: Optional[float] = None           # effective cap (job, else server default)
+    cost_cap_source: Optional[str] = None          # "job" | "server" | None
+    cost_check: Optional[str] = None               # why a live run would be refused, or None
     api_calls: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
@@ -286,7 +362,8 @@ def build_tinker_plan(config: Any, *, settings: Any = None,
             train_cost = train_tokens * price["train"] / 1e6
             ref_cost = (ref_tokens or 0) * price["prefill"] / 1e6
             est = round(train_cost + ref_cost, 6)
-            est_upper = round(train_cost * (CUSTOM_LOSS_COST_FACTOR if is_dpo else 1.0) + ref_cost, 6)
+            # Same formula the running guard in _train_loop sums step by step.
+            est_upper = round(step_cost_usd(price, train_tokens, ref_tokens or 0, is_dpo), 6)
 
     optimizer = {
         "type": "adamw",
@@ -323,7 +400,8 @@ def build_tinker_plan(config: Any, *, settings: Any = None,
                   f"save_state({config.output_name!r})",
                   f"save_weights_for_sampler({config.output_name!r})"]
 
-    return TinkerPlan(
+    cap, cap_source = resolve_cost_cap(config, settings)
+    plan = TinkerPlan(
         provider="tinker",
         live_enabled=live_enabled(settings),
         base_model=config.base_model,
@@ -341,9 +419,13 @@ def build_tinker_plan(config: Any, *, settings: Any = None,
         pricing=pricing,
         est_cost_usd=est,
         est_cost_usd_upper=est_upper,
+        cost_cap_usd=cap,
+        cost_cap_source=cap_source,
         api_calls=api_calls,
         warnings=warnings,
     )
+    plan.cost_check = cost_cap_problem(plan)
+    return plan
 
 
 def _schedule_kind(kind: str, warnings: List[str]) -> str:
@@ -548,9 +630,36 @@ def reference_logprob_sum(logprobs: Sequence[Optional[float]], weights: Sequence
     """Weighted sum of a reference model's logprobs over the target positions.
 
     ``compute_logprobs`` scores the full sequence; position 0 has no logprob,
-    so ``logprobs[1:]`` lines up with ``weights``.
+    so ``logprobs[1:]`` lines up with ``weights``. A missing (``None``) or
+    absent logprob at a position that carries loss weight means the two are
+    misaligned, which would silently skew every DPO reward, so it raises.
     """
-    return float(sum((lp or 0.0) * w for lp, w in zip(list(logprobs)[1:], weights)))
+    shifted = list(logprobs)[1:]
+    if len(shifted) < len(weights) and any(weights[len(shifted):]):
+        raise ProviderError(
+            f"Reference logprobs cover {len(shifted)} target positions but the sequence has "
+            f"{len(weights)} weighted targets; refusing to score a misaligned sequence."
+        )
+    total = 0.0
+    for i, (lp, w) in enumerate(zip(shifted, weights)):
+        if not w:
+            continue
+        if lp is None:
+            raise ProviderError(
+                f"Reference logprob missing at target position {i + 1} (weight {w}); the "
+                "reference scores don't line up with the sequence."
+            )
+        total += lp * w
+    return float(total)
+
+
+def step_cost_usd(price: Dict[str, float], train_tokens: int, reference_tokens: int,
+                  is_dpo: bool) -> float:
+    """Estimated cost of one step, with the same formula as the plan's upper bound."""
+    train = train_tokens * price["train"] / 1e6
+    if is_dpo:
+        train *= CUSTOM_LOSS_COST_FACTOR
+    return train + reference_tokens * price["prefill"] / 1e6
 
 
 def make_dpo_loss_fn(weights: List[List[float]], ref_sums: List[float], beta: float,
@@ -585,11 +694,23 @@ def make_dpo_loss_fn(weights: List[List[float]], ref_sums: List[float], beta: fl
 
 def _train_loop(*, types: Any, training_client: Any, examples: List[Any], plan: TinkerPlan,
                 config: Any, job_id: str, job_manager: Any, event_loop: Any,
-                reference_client: Any = None) -> None:
+                reference_client: Any = None, cost: Optional[Dict[str, float]] = None) -> None:
+    """Run every step. ``cost["spent_usd"]`` accumulates the estimated spend.
+
+    Running cost guard: before each step (including its reference scoring),
+    the step's estimated cost is added to what has been spent; if that would
+    pass ``plan.cost_cap_usd`` the loop raises :class:`TinkerStopped` with a
+    reason, so the caller saves state and stops.
+    """
     is_dpo = plan.training_mode == "dpo"
     opt = plan.optimizer
     total = plan.total_steps or 1
     ref_cache: Dict[int, Tuple[float, float]] = {}   # pair index -> (chosen, rejected) ref sums
+    if cost is None:
+        cost = {}
+    cost.setdefault("spent_usd", 0.0)
+    price = (plan.pricing or {}).get("usd_per_mtok")
+    cap = plan.cost_cap_usd
 
     for step, batch in enumerate(_batches(len(examples), plan.examples_per_step, plan.num_epochs,
                                           int(getattr(config, "seed", 42)),
@@ -597,6 +718,20 @@ def _train_loop(*, types: Any, training_client: Any, examples: List[Any], plan: 
         job = job_manager.get_job(job_id)
         if job is not None and job.stop_requested:
             raise TinkerStopped()
+        if price is not None:
+            if is_dpo:
+                step_train = sum(len(s.weights) for i in batch for s in examples[i])
+                step_ref = sum(len(s.tokens) for i in batch if i not in ref_cache for s in examples[i])
+            else:
+                step_train, step_ref = sum(len(examples[i].weights) for i in batch), 0
+            step_cost = step_cost_usd(price, step_train, step_ref, is_dpo)
+            if cap is not None and cost["spent_usd"] + step_cost > cap + _COST_EPSILON:
+                raise TinkerStopped(
+                    f"Stopped before step {step + 1}/{total}: its estimated cost "
+                    f"({format_usd(step_cost)}) would take the run past the {format_usd(cap)} cost cap "
+                    f"({format_usd(cost['spent_usd'])} spent so far, estimated)."
+                )
+            cost["spent_usd"] += step_cost
         lr = learning_rate_at(step, total, opt["learning_rate"], opt["warmup_steps"], opt["lr_schedule"])
         adam = types.AdamParams(learning_rate=lr, beta1=opt["beta1"], beta2=opt["beta2"],
                                 eps=opt["eps"], weight_decay=opt["weight_decay"],
@@ -632,11 +767,66 @@ def _train_loop(*, types: Any, training_client: Any, examples: List[Any], plan: 
         optim.result()
 
         done = step + 1
+        if price is not None:
+            extra["est_cost_usd_spent"] = round(cost["spent_usd"], 6)
         job_manager.add_metric(job_id, step=done, loss=loss, learning_rate=lr, extra=extra or None)
         job_manager.update_job(job_id, current_step=done, total_steps=total, loss=loss,
                                learning_rate=lr, progress=0.1 + 0.8 * done / total)
         _ws(event_loop, job_id, "training", 0.1 + 0.8 * done / total,
             f"Tinker step {done}/{total}" + (f" loss={loss:.4f}" if loss is not None else ""))
+
+
+# --------------------------------------------------------------------------
+# Restart reconciliation
+# --------------------------------------------------------------------------
+
+# Statuses run_training_tinker moves through while it owns the job.
+TINKER_ACTIVE_STATUSES = frozenset({"initializing", "loading_model", "loading_dataset",
+                                    "training", "saving", "stopping"})
+TINKER_RESTART_ERROR = (
+    "Interrupted by a server restart; Tinker state may exist under its tinker:// paths. "
+    "The run did not finish."
+)
+
+
+def _is_tinker_job(job: Any) -> bool:
+    remote = (getattr(job, "config", None) or {}).get("remote") or {}
+    return bool(remote.get("enabled")) and remote.get("provider") == "tinker"
+
+
+def fail_interrupted_tinker_jobs(job_manager: Any, *, created_before: Optional[float] = None) -> List[str]:
+    """Mark Tinker jobs left mid-run by a restart as failed; returns their ids.
+
+    A Tinker run is driven by a thread in the API process (no subprocess, no
+    rented instance), so it can't survive a restart and nothing else will
+    ever finish the job. ``created_before`` (this process's start time) keeps
+    a job submitted after startup from being swept up with the orphans.
+    """
+    from datetime import datetime
+
+    failed: List[str] = []
+    try:
+        jobs = job_manager.list_jobs(limit=100000)
+    except Exception:
+        logger.exception("Could not list jobs for the Tinker restart scan")
+        return failed
+    for job in jobs:
+        if job.status not in TINKER_ACTIVE_STATUSES or not _is_tinker_job(job):
+            continue
+        if created_before is not None:
+            try:
+                if datetime.fromisoformat(str(job.created_at)).timestamp() >= created_before:
+                    continue
+            except ValueError:
+                pass        # unparseable timestamp: it predates us as far as we can tell
+        try:
+            job_manager.update_job(job.job_id, status="failed", error=TINKER_RESTART_ERROR)
+            failed.append(job.job_id)
+        except Exception:
+            logger.exception("Could not mark interrupted Tinker job %s failed", job.job_id)
+    if failed:
+        logger.warning("Marked %d interrupted Tinker job(s) failed after restart: %s", len(failed), failed)
+    return failed
 
 
 # --------------------------------------------------------------------------
@@ -721,8 +911,10 @@ def run_training_tinker(
     Run (or, by default, dry-run) a Tinker job. Never raises; outcomes land on the job.
 
     Live runs disabled -> tokenize locally, record ``metrics.tinker_plan``, status ``stopped``.
-    Live runs enabled  -> train on Tinker, record ``metrics.tinker`` (tinker:// paths),
-    status ``completed``.
+    Live runs enabled  -> check the cost cap (see module docstring; refusal is
+    status ``failed`` with no SDK call), train on Tinker, record
+    ``metrics.tinker`` (tinker:// paths, estimated spend), status ``completed``
+    (or ``stopped`` with state saved on a stop request or at the cost cap).
     """
     if settings is None:
         from config import settings as app_settings
@@ -730,19 +922,32 @@ def run_training_tinker(
     if provider is None:
         provider = TinkerProvider(getattr(settings, "tinker_api_key", None), settings=settings)
 
+    plan: Optional[TinkerPlan] = None
     try:
         _set_status(job_manager, event_loop, job_id, "initializing", 0.0, "Planning Tinker run")
         plan = provider.plan(config)       # rejects unsupported modes before any work
+        live = provider.live_enabled
 
-        if not provider.live_enabled:
-            try:
-                tokenizer = tokenizer_loader(config)
-                rows = rows_loader(config, uploaded_datasets, tokenizer)
-                _, stats = tokenize_rows(rows, tokenizer, config.training_mode, config.max_length)
-                plan = provider.plan(config, dataset_stats=stats)
-            except Exception as e:
-                logger.warning("Tinker dry run for %s could not tokenize the dataset: %s", job_id, e)
-                plan.warnings.append(f"Exact token counts unavailable ({e}); figures are estimates.")
+        if live and plan.cost_cap_usd is None:
+            # Fail closed before loading or tokenizing anything.
+            raise TinkerCostCapExceeded(plan.cost_check)
+
+        # Exact token counts from the base model's HF tokenizer. No Tinker call:
+        # this is the whole dry run, and the live run's pre-client cost check.
+        try:
+            tokenizer = tokenizer_loader(config)
+            rows = rows_loader(config, uploaded_datasets, tokenizer)
+            _, stats = tokenize_rows(rows, tokenizer, config.training_mode, config.max_length)
+            plan = provider.plan(config, dataset_stats=stats)
+        except Exception as e:
+            logger.warning("Tinker %s for %s could not tokenize the dataset: %s",
+                           "pre-flight cost check" if live else "dry run", job_id, e)
+            plan.warnings.append(
+                f"Exact token counts unavailable ({e}); figures are estimates"
+                + (" and the pre-flight cost check used the config-based estimate." if live else ".")
+            )
+
+        if not live:
             job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict()})
             _set_status(job_manager, event_loop, job_id, "stopped", 0.0,
                         "Tinker dry run complete (live runs disabled)",
@@ -751,6 +956,11 @@ def run_training_tinker(
                               "TINKER_LIVE_ENABLED=true to run for real.")
             return
 
+        if plan.cost_check:
+            raise TinkerCostCapExceeded(plan.cost_check)
+        job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict()})
+
+        # ---- first point where anything reaches Tinker ----
         types = _import_tinker().types
         service = provider.service_client()
         check_model_hosted(service, config.base_model)
@@ -770,6 +980,12 @@ def run_training_tinker(
         plan = provider.plan(config, dataset_stats=stats)
         job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict()},
                                total_steps=plan.total_steps)
+        if plan.cost_check:
+            # Tinker's tokenizer can count differently from the HF one; re-check
+            # with the exact numbers before the first billable step.
+            raise TinkerCostCapExceeded(
+                "After tokenizing with Tinker's tokenizer: " + plan.cost_check
+                .replace("Nothing was sent to Tinker.", "No training step was run."))
 
         reference_client = None
         if plan.training_mode == "dpo":
@@ -778,21 +994,28 @@ def run_training_tinker(
 
         _set_status(job_manager, event_loop, job_id, "training", 0.1, "Training on Tinker")
         stopped = False
+        stop_reason: Optional[str] = None
+        cost: Dict[str, float] = {"spent_usd": 0.0}
         try:
             _train_loop(types=types, training_client=training_client, examples=examples, plan=plan,
                         config=config, job_id=job_id, job_manager=job_manager,
-                        event_loop=event_loop, reference_client=reference_client)
-        except TinkerStopped:
-            stopped = True
+                        event_loop=event_loop, reference_client=reference_client, cost=cost)
+        except TinkerStopped as stop:
+            stopped, stop_reason = True, stop.reason
 
         _set_status(job_manager, event_loop, job_id, "saving", 0.92, "Saving weights on Tinker")
         state = training_client.save_state(name=config.output_name).result()
-        result: Dict[str, Any] = {"state_path": getattr(state, "path", None)}
+        result: Dict[str, Any] = {"state_path": getattr(state, "path", None),
+                                  "est_cost_usd_spent": round(cost["spent_usd"], 6)}
         if not stopped:
             sampler = training_client.save_weights_for_sampler(name=config.output_name).result()
             result["sampler_weights_path"] = getattr(sampler, "path", None)
         job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict(), "tinker": result})
-        if stopped:
+        if stop_reason:
+            _set_status(job_manager, event_loop, job_id, "stopped", None,
+                        "Stopped at the cost cap; Tinker state saved for resume",
+                        error=stop_reason + " Tinker state was saved for resume.")
+        elif stopped:
             _set_status(job_manager, event_loop, job_id, "stopped", None,
                         "Stopped; Tinker state saved for resume")
         else:
@@ -800,6 +1023,9 @@ def run_training_tinker(
     except Exception as e:
         logger.error("Tinker job %s failed: %s", job_id, e, exc_info=not isinstance(e, ProviderError))
         try:
+            if isinstance(e, TinkerCostCapExceeded) and plan is not None:
+                # Keep the plan that was refused so the user can see the numbers.
+                job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict()})
             _set_status(job_manager, event_loop, job_id, "failed", None, f"Tinker run failed: {e}",
                         error=str(e))
         except Exception:

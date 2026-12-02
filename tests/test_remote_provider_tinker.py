@@ -38,8 +38,12 @@ def make_config(**overrides):
     return merlina.TrainingConfig(**base)
 
 
-def live_settings(live=False, key="tk-test-only"):
-    return SimpleNamespace(tinker_live_enabled=live, tinker_api_key=key)
+def live_settings(live=False, key="tk-test-only", cap=None):
+    return SimpleNamespace(tinker_live_enabled=live, tinker_api_key=key, tinker_max_cost_usd=cap)
+
+
+def job_with_cap(cap, **overrides):
+    return make_config(remote={"enabled": True, "provider": "tinker", "max_cost_usd": cap}, **overrides)
 
 
 class ExplodingSDK(pytypes.ModuleType):
@@ -291,6 +295,33 @@ class TestTokenization:
         # position 0 has no logprob; logprobs[1:] align with weights
         assert tk.reference_logprob_sum([None, -1.0, -2.0, -3.0], [0.0, 1.0, 1.0]) == -5.0
 
+    def test_reference_sum_tolerates_none_at_unweighted_positions(self):
+        assert tk.reference_logprob_sum([None, None, -2.0], [0.0, 1.0]) == -2.0
+
+    def test_reference_sum_raises_on_none_at_weighted_position(self):
+        with pytest.raises(ProviderError, match="missing at target position 2"):
+            tk.reference_logprob_sum([None, -1.0, None, -3.0], [0.0, 1.0, 1.0])
+
+    def test_reference_sum_raises_when_logprobs_too_short(self):
+        with pytest.raises(ProviderError, match="misaligned"):
+            tk.reference_logprob_sum([None, -1.0], [1.0, 1.0])
+
+    def test_none_reference_logprob_fails_the_dpo_job(self, monkeypatch):
+        # A misaligned reference must fail the run, not train on skewed rewards.
+        log = []
+        sdk = make_fake_sdk(log)
+        monkeypatch.setitem(sys.modules, "tinker", sdk)
+        monkeypatch.setattr(FakeTrainingClient, "save_weights_and_get_sampling_client",
+                            lambda self, name=None: _Future(SimpleNamespace(
+                                compute_logprobs=lambda mi: _Future([None] * len(mi.tokens)))))
+        jobs = FakeJobs()
+        tk.run_training_tinker("j", make_config(training_mode="dpo"), jobs,
+                               settings=live_settings(live=True, cap=100.0),
+                               tokenizer_loader=lambda c: CharTokenizer(),
+                               rows_loader=lambda c, u, t: ROWS)
+        assert jobs.last("status") == "failed" and "Reference logprob missing" in jobs.last("error")
+        assert not [e for e in log if e[0] == "forward_backward_custom"]
+
 
 # ---------------------------------------------------------------- live gate
 
@@ -414,16 +445,21 @@ def make_fake_sdk(log):
     return mod
 
 
+def run_live(monkeypatch, cfg, *, cap=100.0, stop=False, hf_tokenizer=None):
+    """Run a live job against the fake SDK; returns (sdk call log, FakeJobs)."""
+    log = []
+    monkeypatch.setitem(sys.modules, "tinker", make_fake_sdk(log))
+    jobs = FakeJobs()
+    jobs.stop = stop
+    tk.run_training_tinker("j", cfg, jobs, settings=live_settings(live=True, cap=cap),
+                           rows_loader=lambda c, u, t: ROWS,
+                           tokenizer_loader=lambda c: hf_tokenizer or CharTokenizer())
+    return log, jobs
+
+
 class TestLivePathWithFakeSDK:
     def _run(self, monkeypatch, cfg, stop=False):
-        log = []
-        monkeypatch.setitem(sys.modules, "tinker", make_fake_sdk(log))
-        jobs = FakeJobs()
-        jobs.stop = stop
-        tk.run_training_tinker("j", cfg, jobs, settings=live_settings(live=True),
-                               rows_loader=lambda c, u, t: ROWS,
-                               tokenizer_loader=lambda c: pytest.fail("HF tokenizer used on live path"))
-        return log, jobs
+        return run_live(monkeypatch, cfg, stop=stop)
 
     def test_sft(self, monkeypatch):
         log, jobs = self._run(monkeypatch, make_config(gradient_accumulation_steps=2, num_epochs=2,
@@ -455,22 +491,357 @@ class TestLivePathWithFakeSDK:
         assert not [e for e in log if e[0] in ("forward_backward", "save_weights_for_sampler")]
 
     def test_unhosted_model_fails(self, monkeypatch):
-        log, jobs = self._run(monkeypatch, make_config(base_model="org/not-hosted"))
+        # Priced (so the cost check passes) but not in the fake server's model list.
+        log, jobs = self._run(monkeypatch, make_config(base_model="Qwen/Qwen3-8B"))
         assert jobs.last("status") == "failed" and "does not host" in jobs.last("error")
         assert not [e for e in log if e[0] == "create_lora_training_client"]
 
+    def test_completed_run_records_estimated_spend(self, monkeypatch):
+        log, jobs = self._run(monkeypatch, make_config())
+        result = jobs.last("metrics")["tinker"]
+        plan = jobs.last("metrics")["tinker_plan"]
+        assert result["est_cost_usd_spent"] == pytest.approx(plan["est_cost_usd_upper"], abs=1e-6)
+        assert jobs.metrics_rows[-1]["extra"]["est_cost_usd_spent"] == result["est_cost_usd_spent"]
+
+
+# ---------------------------------------------------------------- cost cap
+
+# Inflated prices for the cost-cap tests ($1 per trained token, $0.30 per
+# reference token) so the toy dataset costs whole dollars and the rounding
+# tolerance (a micro-dollar) never decides an outcome.
+BIG_PRICE = {"prefill": 300_000.0, "train": 1_000_000.0}
+# CharTokenizer: per-row weighted targets are len(prompt)+len(chosen)-1.
+SFT_ROW_TOKENS = [4, 3, 3]
+
+
+def sft_cost(tokens):
+    return tokens * BIG_PRICE["train"] / 1e6
+
+
+class OneTokenTokenizer:
+    """Undercounts badly: every non-empty text is a single token."""
+
+    def encode(self, text, add_special_tokens=False):
+        return [1] if text else []
+
+
+class TestCostCap:
+    @pytest.fixture(autouse=True)
+    def big_prices(self, monkeypatch):
+        monkeypatch.setitem(tk.TINKER_PRICES_PER_MTOK, "qwen3.5-9b", dict(BIG_PRICE))
+
+    def test_resolve_cap_job_overrides_server(self):
+        assert tk.resolve_cost_cap(job_with_cap(5.0), live_settings(cap=1.0)) == (5.0, "job")
+        assert tk.resolve_cost_cap(make_config(), live_settings(cap=1.0)) == (1.0, "server")
+        assert tk.resolve_cost_cap(make_config(), live_settings()) == (None, None)
+
+    def test_job_cap_must_be_positive(self):
+        with pytest.raises(Exception):
+            job_with_cap(0)
+
+    def test_settings_default_has_no_cap(self):
+        from config import Settings
+        assert Settings.model_fields["tinker_max_cost_usd"].default is None
+
+    def test_plan_surfaces_cap_and_check(self, no_sdk):
+        cfg = job_with_cap(1e6, dataset={**make_config().dataset.model_dump(), "max_samples": 10})
+        plan = tk.build_tinker_plan(cfg, settings=live_settings(cap=1.0)).to_dict()
+        assert plan["cost_cap_usd"] == 1e6 and plan["cost_cap_source"] == "job"
+        assert plan["est_cost_usd_upper"] <= 1e6 and plan["cost_check"] is None
+
+        uncapped = tk.build_tinker_plan(make_config(), settings=live_settings()).to_dict()
+        assert uncapped["cost_cap_usd"] is None and "need a cost cap" in uncapped["cost_check"]
+
+    def test_plan_endpoint_shows_cap(self, no_sdk, monkeypatch):
+        from fastapi.testclient import TestClient
+        monkeypatch.setattr(merlina.settings, "tinker_max_cost_usd", 7.5, raising=False)
+        resp = TestClient(merlina.app).post("/remote/plan", json=make_config().model_dump())
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["cost_cap_usd"] == 7.5 and resp.json()["cost_cap_source"] == "server"
+
+    def test_live_without_cap_refused_before_any_client(self, no_sdk):
+        jobs = FakeJobs()
+        tk.run_training_tinker("j", make_config(), jobs, settings=live_settings(live=True),
+                               tokenizer_loader=lambda c: pytest.fail("tokenizer loaded"),
+                               rows_loader=lambda *a: pytest.fail("dataset loaded"))
+        assert jobs.last("status") == "failed"
+        assert "need a cost cap" in jobs.last("error") and "TINKER_MAX_COST_USD" in jobs.last("error")
+
+    def test_estimate_over_cap_refused_before_client(self, no_sdk):
+        jobs = FakeJobs()
+        cap = sft_cost(sum(SFT_ROW_TOKENS)) / 10
+        tk.run_training_tinker("j", make_config(num_epochs=1), jobs, settings=live_settings(live=True, cap=cap),
+                               tokenizer_loader=lambda c: CharTokenizer(),
+                               rows_loader=lambda c, u, t: ROWS)
+        assert jobs.last("status") == "failed" and "exceeds the" in jobs.last("error")
+        plan = jobs.last("metrics")["tinker_plan"]
+        assert plan["tokens_exact"] and plan["cost_check"]
+        assert plan["est_cost_usd_upper"] == pytest.approx(sft_cost(sum(SFT_ROW_TOKENS)), abs=1e-6)
+
+    def test_job_cap_overrides_server_default_end_to_end(self, monkeypatch):
+        # The server default alone would refuse this run; the job's own cap allows it.
+        log, jobs = run_live(monkeypatch, job_with_cap(100.0), cap=1e-9)
+        assert jobs.last("status") == "completed", jobs.updates
+        assert jobs.last("metrics")["tinker_plan"]["cost_cap_source"] == "job"
+
+    def test_job_cap_can_be_stricter_than_server(self, no_sdk):
+        jobs = FakeJobs()
+        tk.run_training_tinker("j", job_with_cap(1e-9), jobs, settings=live_settings(live=True, cap=100.0),
+                               tokenizer_loader=lambda c: CharTokenizer(),
+                               rows_loader=lambda c, u, t: ROWS)
+        assert jobs.last("status") == "failed" and "(job setting)" in jobs.last("error")
+
+    def test_unpriced_model_refused(self, no_sdk):
+        jobs = FakeJobs()
+        tk.run_training_tinker("j", make_config(base_model="org/never-heard-of-it"), jobs,
+                               settings=live_settings(live=True, cap=100.0),
+                               tokenizer_loader=lambda c: CharTokenizer(),
+                               rows_loader=lambda c, u, t: ROWS)
+        assert jobs.last("status") == "failed" and "No Tinker list price" in jobs.last("error")
+
+    def test_no_estimate_possible_refused(self, no_sdk):
+        def boom(_):
+            raise OSError("gated tokenizer")
+        jobs = FakeJobs()
+        tk.run_training_tinker("j", make_config(), jobs, settings=live_settings(live=True, cap=100.0),
+                               tokenizer_loader=boom)
+        assert jobs.last("status") == "failed" and "can't be estimated" in jobs.last("error")
+        assert any("gated tokenizer" in w for w in jobs.last("metrics")["tinker_plan"]["warnings"])
+
+    def test_tokenizer_failure_falls_back_to_config_estimate(self, monkeypatch):
+        def boom(_):
+            raise OSError("gated tokenizer")
+        log = []
+        monkeypatch.setitem(sys.modules, "tinker", make_fake_sdk(log))
+        jobs = FakeJobs()
+        cfg = make_config(dataset={**make_config().dataset.model_dump(), "max_samples": 3})
+        tk.run_training_tinker("j", cfg, jobs, settings=live_settings(live=True, cap=1e6),
+                               tokenizer_loader=boom, rows_loader=lambda c, u, t: ROWS)
+        assert jobs.last("status") == "completed", jobs.updates
+        # The first recorded plan (before the client existed) says which estimate it used.
+        first = next(u["metrics"]["tinker_plan"] for u in jobs.updates if "metrics" in u)
+        assert not first["tokens_exact"]
+        assert any("config-based estimate" in w for w in first["warnings"])
+
+    def test_recheck_after_exact_tokenization(self, monkeypatch):
+        # The HF tokenizer undercounts (3 tokens), Tinker's counts 10: the pre-check
+        # passes, the re-check refuses before any training or reference call.
+        cap = sft_cost(5)
+        log, jobs = run_live(monkeypatch, make_config(num_epochs=1), cap=cap,
+                             hf_tokenizer=OneTokenTokenizer())
+        assert jobs.last("status") == "failed", jobs.updates
+        assert "After tokenizing with Tinker's tokenizer" in jobs.last("error")
+        assert any(e[0] == "create_lora_training_client" for e in log)
+        assert not [e for e in log if e[0] in ("forward_backward", "optim_step", "reference")]
+
+    def test_running_guard_stops_sft_with_state_saved(self, monkeypatch):
+        # Defeat the up-front checks so the running guard is what trips.
+        monkeypatch.setattr(tk, "cost_cap_problem", lambda plan: None)
+        cap = sft_cost(4 + 3) + sft_cost(1)          # room for steps 1-2, not 3
+        cfg = make_config(gradient_accumulation_steps=1, num_epochs=1, shuffle_dataset=False)
+        log, jobs = run_live(monkeypatch, cfg, cap=cap)
+        assert len([e for e in log if e[0] == "forward_backward"]) == 2
+        assert ("save_state", "tinker-test") in log
+        assert not [e for e in log if e[0] == "save_weights_for_sampler"]
+        assert jobs.last("status") == "stopped"
+        assert "cost cap" in jobs.last("error") and "step 3/3" in jobs.last("error")
+        spent = jobs.last("metrics")["tinker"]["est_cost_usd_spent"]
+        assert spent == pytest.approx(sft_cost(7), abs=1e-9) and spent <= cap
+
+    def test_running_guard_counts_dpo_reference_scoring(self, monkeypatch):
+        monkeypatch.setattr(tk, "cost_cap_problem", lambda plan: None)
+        price = BIG_PRICE
+        # Pair 0: weighted targets 4 + 3, reference tokens 5 + 4.
+        pair0 = (7 * price["train"] * tk.CUSTOM_LOSS_COST_FACTOR + 9 * price["prefill"]) / 1e6
+        cfg = make_config(training_mode="dpo", gradient_accumulation_steps=1, num_epochs=1,
+                          shuffle_dataset=False)
+        log, jobs = run_live(monkeypatch, cfg, cap=pair0 * 1.2)
+        assert jobs.last("status") == "stopped", jobs.updates
+        # The step that would pass the cap made no calls at all, reference scoring included.
+        assert len([e for e in log if e[0] == "compute_logprobs"]) == 2
+        assert len([e for e in log if e[0] == "forward_backward_custom"]) == 1
+        assert jobs.last("metrics")["tinker"]["est_cost_usd_spent"] == pytest.approx(pair0, abs=1e-9)
+
+    def test_dry_run_unaffected_by_missing_cap(self, no_sdk):
+        jobs = FakeJobs()
+        tk.run_training_tinker("j", make_config(), jobs, settings=live_settings(live=False),
+                               tokenizer_loader=lambda c: CharTokenizer(),
+                               rows_loader=lambda c, u, t: ROWS)
+        assert jobs.last("status") == "stopped" and "Dry run only" in jobs.last("error")
+        plan = jobs.last("metrics")["tinker_plan"]
+        assert plan["tokens_exact"] and plan["cost_cap_usd"] is None
+
+    def test_dry_run_unaffected_by_cap_exceeded(self, no_sdk):
+        jobs = FakeJobs()
+        tk.run_training_tinker("j", make_config(), jobs, settings=live_settings(live=False, cap=1e-9),
+                               tokenizer_loader=lambda c: CharTokenizer(),
+                               rows_loader=lambda c, u, t: ROWS)
+        assert jobs.last("status") == "stopped" and "Dry run only" in jobs.last("error")
+        assert "exceeds" in jobs.last("metrics")["tinker_plan"]["cost_check"]
+
+
+class TestPreflightCost:
+    def _check(self, cfg, settings):
+        from src.preflight_checks import PreflightValidator
+        v = PreflightValidator()
+        details = v._check_tinker_config(cfg, settings, {})
+        return v, details
+
+    def _sized(self, n=100, **kw):
+        return make_config(dataset={**make_config().dataset.model_dump(), "max_samples": n}, **kw)
+
+    def test_live_without_cap_is_error(self):
+        v, _ = self._check(make_config(), live_settings(live=True))
+        assert any("need a cost cap" in e for e in v.errors)
+
+    def test_live_estimate_over_cap_is_error(self):
+        v, details = self._check(self._sized(), live_settings(live=True, cap=0.01))
+        assert any("exceeds the $0.0100 cost cap (server setting)" in e for e in v.errors)
+        assert details["cost_cap_usd"] == 0.01 and details["est_cost_usd_upper"] > 0.01
+
+    def test_live_within_cap_warns_with_estimate_and_data_egress(self):
+        v, _ = self._check(self._sized(), live_settings(live=True, cap=500.0))
+        assert not v.errors
+        assert any("within the $500.00 cost cap" in w for w in v.warnings)
+        assert any("sent to Thinking Machines" in w for w in v.warnings)
+
+    def test_live_unknown_size_warns(self):
+        v, _ = self._check(make_config(), live_settings(live=True, cap=5.0))
+        assert not v.errors
+        assert any("can't be estimated from the config alone" in w for w in v.warnings)
+
+    def test_live_unpriced_model_is_error(self):
+        v, _ = self._check(make_config(base_model="org/never-heard-of-it"),
+                           live_settings(live=True, cap=5.0))
+        assert any("No Tinker list price" in e for e in v.errors)
+
+    def test_job_cap_used_in_preflight(self):
+        v, details = self._check(self._sized(remote={"enabled": True, "provider": "tinker",
+                                                     "max_cost_usd": 0.01}),
+                                 live_settings(live=True, cap=500.0))
+        assert details["cost_cap_source"] == "job"
+        assert any("(job setting)" in e for e in v.errors)
+
+    def test_dry_run_needs_no_cap(self):
+        v, _ = self._check(make_config(), live_settings(live=False))
+        assert not v.errors
+        assert any("live runs are disabled" in w for w in v.warnings)
+
+
+# ---------------------------------------------------------------- restart reconciliation
+
+class TestRestartReconciliation:
+    def _jobs(self, tmp_path):
+        from src.job_manager import JobManager
+        jm = JobManager(str(tmp_path / "jobs.db"))
+        tinker = make_config().model_dump()
+        runpod = make_config(remote={"enabled": True}).model_dump()
+        local = make_config(remote=None).model_dump()
+        for job_id, cfg, status in [
+            ("tk_training", tinker, "training"),
+            ("tk_saving", tinker, "saving"),
+            ("tk_loading", tinker, "loading_dataset"),
+            ("tk_queued", tinker, "queued"),
+            ("tk_done", tinker, "completed"),
+            ("rp_training", runpod, "training"),
+            ("local_training", local, "training"),
+        ]:
+            jm.create_job(job_id, cfg)
+            jm.update_job(job_id, status=status)
+        return jm
+
+    def test_interrupted_tinker_jobs_marked_failed(self, tmp_path):
+        import time
+        jm = self._jobs(tmp_path)
+        failed = tk.fail_interrupted_tinker_jobs(jm, created_before=time.time() + 60)
+        assert sorted(failed) == ["tk_loading", "tk_saving", "tk_training"]
+        job = jm.get_job("tk_training")
+        assert job.status == "failed"
+        assert "interrupted by a server restart" in job.error.lower() and "tinker://" in job.error
+        for untouched, status in [("tk_queued", "queued"), ("tk_done", "completed"),
+                                  ("rp_training", "training"), ("local_training", "training")]:
+            assert jm.get_job(untouched).status == status
+
+    def test_jobs_created_after_startup_are_left_alone(self, tmp_path):
+        import time
+        jm = self._jobs(tmp_path)
+        assert tk.fail_interrupted_tinker_jobs(jm, created_before=time.time() - 3600) == []
+        assert jm.get_job("tk_training").status == "training"
+
+    def test_startup_hook_runs_the_scan(self):
+        import inspect
+        assert "fail_interrupted_tinker_jobs" in inspect.getsource(merlina._reconcile_jobs_after_restart)
+
+
+# ---------------------------------------------------------------- DPO loss math (real torch)
+
+# tests/conftest.py replaces torch with a MagicMock for the whole session, so
+# the loss is checked in a fresh interpreter that imports the real thing.
+DPO_CHECK = r"""
+import math, sys
+try:
+    import torch
+    torch.dot
+except Exception:
+    sys.exit(77)
+sys.path.insert(0, sys.argv[1])
+from src.remote.providers import tinker as tk
+
+def logsig(x):
+    return -math.log1p(math.exp(-x))
+
+beta = 0.5
+# Interleaved [c0, r0, c1, r1]; zero weights mark prompt (masked) positions.
+weights = [[0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]]
+values = [[-0.3, -0.7, -1.1], [-0.2, -0.9, -0.4], [-1.3, -0.6, -0.8], [-0.5, -0.25, -0.75]]
+ref = [-2.0, -1.0, -0.5, -1.2]
+
+for ls in (0.0, 0.1):
+    lps = [torch.tensor(v, dtype=torch.float32, requires_grad=True) for v in values]
+    loss, metrics = tk.make_dpo_loss_fn(weights, ref, beta, ls)(None, lps)
+    s = [sum(v * w for v, w in zip(vals, ws)) for vals, ws in zip(values, weights)]
+    zs = [beta * ((s[2*p] - ref[2*p]) - (s[2*p+1] - ref[2*p+1])) for p in range(2)]
+    expected = sum(-(1 - ls) * logsig(z) - ls * logsig(-z) for z in zs) / 2
+    assert abs(float(loss) - expected) < 1e-5, (ls, float(loss), expected)
+    assert metrics["accuracy"] == sum(z > 0 for z in zs) / 2
+    loss.backward()
+    for p, z in enumerate(zs):
+        dz = (-(1 - ls) * (1 - 1 / (1 + math.exp(-z))) + ls / (1 + math.exp(-z))) / 2
+        for k, sign in ((2 * p, 1.0), (2 * p + 1, -1.0)):
+            grad = lps[k].grad.tolist()
+            for g, w in zip(grad, weights[k]):
+                assert abs(g - sign * beta * dz * w) < 1e-5, (ls, k, grad)
+                if w == 0.0:
+                    assert g == 0.0, ("masked position has gradient", ls, k, grad)
+                elif sign > 0:
+                    assert g < 0, ("raising a chosen logprob must lower the loss", ls, k, grad)
+                else:
+                    assert g > 0, ("raising a rejected logprob must raise the loss", ls, k, grad)
+
+# Alignment: score the reference over full sequences exactly as the live loop
+# does; a policy identical to the reference must give log 2 and zero margin.
+c, _ = tk.build_sequence([1, 2, 3], [4, 5], max_length=16)
+r, _ = tk.build_sequence([1, 2, 3], [6, 7, 8], max_length=16)
+seqs = [c, r]
+target_lps = [[-0.1 * (i + 1) for i in range(len(x.targets))] for x in seqs]
+refs = [tk.reference_logprob_sum([None] + lp, x.weights) for lp, x in zip(target_lps, seqs)]
+assert refs[0] == sum(lp * w for lp, w in zip(target_lps[0], c.weights))
+loss, metrics = tk.make_dpo_loss_fn([x.weights for x in seqs], refs, 0.1)(
+    None, [torch.tensor(lp) for lp in target_lps])
+assert abs(float(loss) - math.log(2)) < 1e-6 and abs(metrics["margin"]) < 1e-6, (float(loss), metrics)
+print("ok")
+"""
+
 
 class TestDpoLossMath:
-    def test_loss_matches_reference_formula(self):
-        torch = pytest.importorskip("torch")
-        if not hasattr(torch, "dot") or type(torch).__name__ == "MagicMock":
-            pytest.skip("real torch not available")
-        import math
-        fn = tk.make_dpo_loss_fn([[1.0, 1.0], [1.0, 1.0]], [-2.0, -2.0], beta=0.5)
-        loss, m = fn(None, [torch.tensor([-0.5, -0.5]), torch.tensor([-1.5, -1.5])])
-        # chosen ratio = -1 - -2 = 1; rejected = -3 - -2 = -1; logits = 0.5 * 2 = 1
-        assert float(loss) == pytest.approx(math.log1p(math.exp(-1.0)), rel=1e-5)
-        assert m["accuracy"] == 1.0
+    def test_dpo_loss_against_closed_form_with_real_torch(self):
+        import subprocess
+        root = str(Path(__file__).parent.parent)
+        proc = subprocess.run([sys.executable, "-c", DPO_CHECK, root], capture_output=True,
+                              text=True, timeout=300, cwd=root)
+        if proc.returncode == 77:
+            pytest.skip("real torch is not importable in a fresh interpreter")
+        assert proc.returncode == 0 and "ok" in proc.stdout, proc.stdout + proc.stderr
 
 
 if __name__ == "__main__":

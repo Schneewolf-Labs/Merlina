@@ -127,7 +127,15 @@ local/uploaded datasets work without S3.
 # .env
 TINKER_API_KEY=tml-...
 TINKER_LIVE_ENABLED=false   # default: dry runs only, no API calls
+TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless the job sets one)
 ```
+
+> **Your training data leaves this machine on a live run.** Tokenizing
+> happens locally, but every training example (prompt and response tokens,
+> including uploaded and private datasets) is sent to Thinking Machines'
+> servers to train on, and the trained weights stay there. Dry runs send
+> nothing. Don't run data on Tinker that you aren't allowed to share with a
+> third-party processor.
 
 - **Modes:** `sft` and `dpo` only. ORPO, SimPO, CPO, IPO, KTO, full
   fine-tuning (`use_lora: false`) and 4-bit (`use_4bit: true` — set it to
@@ -142,6 +150,25 @@ TINKER_LIVE_ENABLED=false   # default: dry runs only, no API calls
   job records `tinker://` paths for the saved state (resumable) and the
   sampler weights in `metrics.tinker`. Download them with
   `tinker checkpoint download <path>`.
+- **Cost cap (required for live runs):** set `remote.max_cost_usd` on the
+  job, or `TINKER_MAX_COST_USD` in `.env` as the default (the job value
+  wins, in either direction). Live runs **fail closed**: with no cap at
+  all, the job fails before anything is sent to Tinker. Before any API
+  call, Merlina tokenizes the dataset with the HuggingFace tokenizer and
+  refuses the run if the plan's upper-bound estimate (`est_cost_usd_upper`)
+  exceeds the cap. It also refuses if no estimate is possible: an unpriced
+  model, or a tokenizer that won't load with `dataset.max_samples` unset.
+  The estimate is checked again with Tinker's own token counts before the
+  first step. During training a running estimate (same prices and formula)
+  stops the run before any step that would pass the cap; state is saved
+  and the job ends `stopped` with the reason. The plan (`POST /remote/plan`,
+  `metrics.tinker_plan`) shows `cost_cap_usd`, `cost_cap_source` and
+  `cost_check`. Preflight reports the same. These are estimates from list
+  prices (short-context tier). Tinker bills from its own meter, so treat
+  the cap as a guard rail and also set a limit in Tinker's console.
+- **Restarts:** a Tinker run is driven from inside the Merlina process. If
+  the server restarts mid-run, the job is marked `failed` on startup.
+  Whatever state was saved may still exist under its `tinker://` paths.
 - DPO follows the tinker-cookbook recipe: the reference policy is a frozen
   snapshot of the initial weights, scored once per sequence; the loss runs
   through `forward_backward_custom` (allow up to ~1.5x the SFT train cost;

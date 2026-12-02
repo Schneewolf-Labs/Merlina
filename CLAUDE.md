@@ -612,8 +612,11 @@ no form UI yet — `form_config.js` emits `remote: null`).
   to `run_training_tinker`, and `/remote/plan` returns `build_tinker_plan`.
   SFT/DPO only. `TinkerProvider.service_client()` is the single gate to the
   paid API and refuses unless `TINKER_LIVE_ENABLED=true` and
-  `TINKER_API_KEY` are set; the `tinker` SDK is lazily imported. Tests
-  (`tests/test_remote_provider_tinker.py`) fake the SDK — never call it.
+  `TINKER_API_KEY` are set; the `tinker` SDK is lazily imported. Live runs
+  fail closed on cost: no cap (`remote.max_cost_usd`, else
+  `TINKER_MAX_COST_USD`), no estimate, or estimate over the cap → refused
+  before `service_client()`; `_train_loop` stops at the cap with state saved.
+  Tests (`tests/test_remote_provider_tinker.py`) fake the SDK — never call it.
 - `orchestrator.py` — `run_training_remote(...)`, the remote sibling of
   `run_training_sync` (dispatched in `_make_training_callback`). Polls the
   worker, mirrors status/metrics into JobManager + WebSockets, enforces

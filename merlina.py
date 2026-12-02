@@ -246,6 +246,13 @@ async def _reconcile_jobs_after_restart():
         except Exception:
             logger.exception("Could not reconcile remote inference sessions after restart")
         try:
+            # Tinker runs are driven by a thread in this process, which a restart
+            # kills; the remote reconciler below doesn't track them (no instances).
+            from src.remote.providers.tinker import fail_interrupted_tinker_jobs
+            fail_interrupted_tinker_jobs(job_manager, created_before=_PROCESS_STARTED_AT)
+        except Exception:
+            logger.exception("Could not reconcile interrupted Tinker jobs after restart")
+        try:
             # Startup pass, then periodic passes while remote work is outstanding:
             # a run whose lease was still valid at restart must be re-checked.
             from src.remote.cleanup import start_reconciler
@@ -505,6 +512,8 @@ class RemoteComputeConfig(BaseModel):
     hosted LoRA training API, not an instance rental. Only SFT and DPO are
     supported there, the instance/merge fields below are ignored, and live
     runs stay disabled until TINKER_LIVE_ENABLED=true (dry-run plan only).
+    Live Tinker runs also need a cost cap (``max_cost_usd`` or the server's
+    TINKER_MAX_COST_USD) and send the tokenized dataset to Thinking Machines.
     """
     enabled: bool = Field(False, description="Run this job on remote rented compute")
     provider: Literal["runpod", "tinker"] = Field(
@@ -531,6 +540,13 @@ class RemoteComputeConfig(BaseModel):
     max_runtime_hours: float = Field(
         48.0, gt=0, le=168,
         description="Hard cap — instances are terminated when this elapses"
+    )
+    max_cost_usd: Optional[float] = Field(
+        None, gt=0,
+        description="Tinker only: spend cap in USD for the whole run (overrides the server's "
+                    "TINKER_MAX_COST_USD). A live run is refused if its estimated cost exceeds "
+                    "it, and stops (state saved) if the running estimate would pass it. Live "
+                    "Tinker runs with no cap at all are refused."
     )
     merge_strategy: Literal["auto", "local", "remote", "skip"] = Field(
         "auto",

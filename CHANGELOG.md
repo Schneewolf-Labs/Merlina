@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are rejected up front. Live runs are off until `TINKER_LIVE_ENABLED=true`; until then
   `POST /remote/plan` and submitted jobs produce a dry-run plan (steps, tokens, estimated
   cost) without calling the API. The `tinker` SDK is optional and imported only for live runs.
+  Live runs need a cost cap (`remote.max_cost_usd`, or `TINKER_MAX_COST_USD` as the server
+  default) and fail closed without one. A run whose estimated upper-bound cost exceeds the cap,
+  or can't be estimated, is refused before any API call. A running estimate stops training at
+  the cap with state saved. A live run sends the tokenized training data to Thinking Machines.
+  Tinker jobs interrupted by a server restart are marked failed on startup.
 
 ### Fixed
 

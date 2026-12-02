@@ -193,8 +193,14 @@ class Settings(BaseSettings):
     tinker_api_key: Optional[str] = None
     # Safety switch: OFF by default. While false, Tinker jobs only produce a
     # dry-run plan (POST /remote/plan, or the job's metrics) and never call the
-    # Tinker API. Set TINKER_LIVE_ENABLED=true to allow paid runs.
+    # Tinker API. Set TINKER_LIVE_ENABLED=true to allow paid runs. A live run
+    # sends the tokenized training data to Thinking Machines' servers.
     tinker_live_enabled: bool = False
+    # Default spend cap (USD) for a live Tinker run; a job's remote.max_cost_usd
+    # overrides it. Live runs FAIL CLOSED: with neither set they are refused.
+    # The cap is checked against the run's estimated upper-bound cost before any
+    # API call, and a running estimate stops the run (state saved) at the cap.
+    tinker_max_cost_usd: Optional[float] = None
 
     # ==========================================
     # System Configuration
