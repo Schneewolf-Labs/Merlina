@@ -60,6 +60,19 @@ class ComputeProvider(ABC):
         """Public HTTPS URL that reaches ``port`` on the instance, if any."""
 
 
+# Settings attribute holding each provider's API key.
+_API_KEY_SETTINGS = {
+    "runpod": "runpod_api_key",
+    "tinker": "tinker_api_key",
+}
+
+
+def provider_api_key(settings, name: str) -> Optional[str]:
+    """The configured API key for provider ``name`` (``None`` when unset)."""
+    attr = _API_KEY_SETTINGS.get(name)
+    return getattr(settings, attr, None) if attr else None
+
+
 def get_provider(name: str, *, api_key: Optional[str] = None) -> ComputeProvider:
     """Factory for providers by name."""
     if name == "runpod":
@@ -70,4 +83,9 @@ def get_provider(name: str, *, api_key: Optional[str] = None) -> ComputeProvider
                 "(create one at https://www.runpod.io/console/user/settings)."
             )
         return RunPodProvider(api_key)
-    raise ProviderError(f"Unknown compute provider: {name!r} (supported: runpod)")
+    if name == "tinker":
+        # No key needed to construct: dry-run planning works without one. The
+        # live path checks for TINKER_API_KEY before any API call.
+        from .tinker import TinkerProvider
+        return TinkerProvider(api_key)
+    raise ProviderError(f"Unknown compute provider: {name!r} (supported: runpod, tinker)")

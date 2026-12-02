@@ -113,6 +113,43 @@ choice: the trained adapter is a few GB, while merged weights would be
 - Spot/interruptible instances aren't used yet (no mid-run resume).
 - Configure via API/config JSON — the form UI is a follow-up.
 
+## Tinker (hosted LoRA training) — SFT and DPO, dry run first
+
+`remote.provider: "tinker"` sends the job to
+[Tinker](https://tinker-docs.thinkingmachines.ai/) (Thinking Machines Lab)
+instead of renting a GPU. Tinker hosts the base models and the trainer;
+Merlina loads, formats and tokenizes your dataset **locally** and drives
+the run with `forward_backward` / `optim_step` calls. There is no instance,
+so the GPU, disk, merge and artifact-store settings above don't apply, and
+local/uploaded datasets work without S3.
+
+```bash
+# .env
+TINKER_API_KEY=tml-...
+TINKER_LIVE_ENABLED=false   # default: dry runs only, no API calls
+```
+
+- **Modes:** `sft` and `dpo` only. ORPO, SimPO, CPO, IPO, KTO, full
+  fine-tuning (`use_lora: false`) and 4-bit (`use_4bit: true` — set it to
+  `false`) are rejected with an explanation.
+- **Dry run:** `POST /remote/plan` with `remote.provider: "tinker"` returns
+  the model, mode, LoRA mapping, step count, token budget and an estimated
+  cost from Tinker's list prices. It never calls Tinker. Submitting a job
+  while `TINKER_LIVE_ENABLED` is off tokenizes the dataset with the model's
+  HuggingFace tokenizer, stores an exact plan in the job's
+  `metrics.tinker_plan`, and stops.
+- **Live run:** set `TINKER_LIVE_ENABLED=true`. Weights stay in Tinker; the
+  job records `tinker://` paths for the saved state (resumable) and the
+  sampler weights in `metrics.tinker`. Download them with
+  `tinker checkpoint download <path>`.
+- DPO follows the tinker-cookbook recipe: the reference policy is a frozen
+  snapshot of the initial weights, scored once per sequence; the loss runs
+  through `forward_backward_custom` (allow up to ~1.5x the SFT train cost;
+  the plan's `est_cost_usd_upper` includes this).
+- `target_modules` map coarsely onto Tinker's switches (attention / MLP /
+  unembed); `lora_alpha`, `modules_to_save` other than `lm_head`, evals and
+  `push_to_hub` are not applied (the plan lists every ignored setting).
+
 ## How it works (one paragraph)
 
 The control plane builds the plan, creates the instance with the job

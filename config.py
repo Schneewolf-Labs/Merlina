@@ -185,6 +185,18 @@ class Settings(BaseSettings):
     remote_local_data_roots: str = ""
 
     # ==========================================
+    # Tinker (Thinking Machines Lab hosted LoRA training)
+    # ==========================================
+    # API key for remote.provider == "tinker" (https://tinker-console.thinkingmachines.ai).
+    # Tinker is a hosted training API, not an instance rental: Merlina tokenizes
+    # locally and sends forward/backward + optimizer steps to Tinker.
+    tinker_api_key: Optional[str] = None
+    # Safety switch: OFF by default. While false, Tinker jobs only produce a
+    # dry-run plan (POST /remote/plan, or the job's metrics) and never call the
+    # Tinker API. Set TINKER_LIVE_ENABLED=true to allow paid runs.
+    tinker_live_enabled: bool = False
+
+    # ==========================================
     # System Configuration
     # ==========================================
     cuda_visible_devices: Optional[str] = None

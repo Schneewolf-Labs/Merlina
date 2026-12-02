@@ -199,6 +199,9 @@ class PreflightValidator:
 
         details: Dict[str, Any] = {"provider": config.remote.provider}
 
+        if config.remote.provider == "tinker":
+            return self._check_tinker_config(config, settings, details)
+
         if config.remote.provider == "runpod" and not getattr(settings, "runpod_api_key", None):
             self.errors.append(
                 "Remote execution requires RUNPOD_API_KEY in the server's .env "
@@ -248,6 +251,30 @@ class PreflightValidator:
             except Exception as e:
                 self.errors.append(f"Base model '{config.base_model}': {e}")
 
+        return details
+
+    def _check_tinker_config(self, config: Any, settings: Any, details: Dict[str, Any]) -> Dict[str, Any]:
+        """Tinker is a hosted API: no instances, no artifact store, SFT/DPO only.
+
+        Datasets are tokenized on this machine, so local/uploaded sources are
+        fine; the base model must be one Tinker hosts (a HuggingFace id).
+        """
+        from src.remote.providers.tinker import check_tinker_compatible, live_enabled
+
+        self.errors.extend(check_tinker_compatible(config))
+        if is_local_model_path(config.base_model) or str(config.base_model).startswith("store:"):
+            self.errors.append(
+                f"Base model '{config.base_model}' is not a HuggingFace id. Tinker trains "
+                "only the base models it hosts."
+            )
+        details["live_enabled"] = live_enabled(settings)
+        if not details["live_enabled"]:
+            self.warnings.append(
+                "Tinker live runs are disabled (TINKER_LIVE_ENABLED is not set): this job "
+                "will record a dry-run plan and stop without calling the Tinker API."
+            )
+        elif not getattr(settings, "tinker_api_key", None):
+            self.errors.append("Tinker runs require TINKER_API_KEY in the server's .env.")
         return details
 
     def _check_diffusion_config(self, config: Any) -> Dict[str, Any]:

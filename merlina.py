@@ -500,9 +500,18 @@ class RemoteComputeConfig(BaseModel):
     (bring-your-own API key, configured server-side via RUNPOD_API_KEY);
     Merlina orchestrates, polls progress, moves artifacts, and tears the
     instances down.
+
+    ``provider="tinker"`` is different: Tinker (Thinking Machines Lab) is a
+    hosted LoRA training API, not an instance rental. Only SFT and DPO are
+    supported there, the instance/merge fields below are ignored, and live
+    runs stay disabled until TINKER_LIVE_ENABLED=true (dry-run plan only).
     """
     enabled: bool = Field(False, description="Run this job on remote rented compute")
-    provider: Literal["runpod"] = Field("runpod", description="Compute provider")
+    provider: Literal["runpod", "tinker"] = Field(
+        "runpod",
+        description="Compute provider: 'runpod' (rented GPU instances) or 'tinker' "
+                    "(hosted LoRA API; SFT/DPO only, dry-run unless TINKER_LIVE_ENABLED)"
+    )
     gpu_type_id: Optional[str] = Field(
         None,
         description="Explicit GPU type (provider id, e.g. 'NVIDIA H200'). "
@@ -1566,10 +1575,10 @@ async def list_remote_gpu_offers(provider: str = "runpod"):
     Requires the provider's API key in server settings (e.g. RUNPOD_API_KEY).
     """
     from dataclasses import asdict
-    from src.remote.providers import ProviderError, get_provider
+    from src.remote.providers import ProviderError, get_provider, provider_api_key
 
     try:
-        prov = get_provider(provider, api_key=settings.runpod_api_key)
+        prov = get_provider(provider, api_key=provider_api_key(settings, provider))
         offers = await asyncio.to_thread(prov.list_gpu_offers)
         return {"provider": provider, "offers": [asdict(o) for o in offers]}
     except ProviderError as e:
@@ -1594,6 +1603,16 @@ async def preview_remote_plan(config: TrainingConfig):
             status_code=400,
             detail="Config has no remote execution enabled — set remote.enabled=true."
         )
+
+    if config.remote.provider == "tinker":
+        # Hosted API: nothing to size or rent. The plan is a pure dry run —
+        # it never calls Tinker, even when TINKER_LIVE_ENABLED is set.
+        from src.remote.providers.tinker import build_tinker_plan
+        try:
+            plan = await asyncio.to_thread(build_tinker_plan, config, settings=settings)
+        except ProviderError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return plan.to_dict()
 
     offers = None
     if settings.runpod_api_key:
@@ -1928,6 +1947,14 @@ def _make_training_callback(event_loop):
         from src.training_runner import run_training_sync, run_training_distributed, _get_distributed_gpu_count
         from pydantic import TypeAdapter
         config_obj = TypeAdapter(TrainingConfig).validate_python(config_dict)
+
+        if config_obj.remote and config_obj.remote.enabled and config_obj.remote.provider == "tinker":
+            # Hosted API, not an instance rental: its own runner, which stays
+            # a dry run unless TINKER_LIVE_ENABLED is set.
+            from src.remote.providers.tinker import run_training_tinker
+            logger.info(f"Dispatching job {job_id} to Tinker")
+            run_training_tinker(job_id, config_obj, job_manager, uploaded_datasets, event_loop)
+            return
 
         if config_obj.remote and config_obj.remote.enabled:
             from src.remote.orchestrator import run_training_remote

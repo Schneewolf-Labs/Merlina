@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Tinker provider (SFT/DPO, dry run first).** `remote.provider: "tinker"` trains LoRA
+  adapters on Thinking Machines Lab's hosted Tinker API instead of a rented GPU. Merlina
+  tokenizes locally and drives `forward_backward` / `optim_step`; DPO uses a frozen
+  reference snapshot and `forward_backward_custom`. Other modes, full fine-tuning and 4-bit
+  are rejected up front. Live runs are off until `TINKER_LIVE_ENABLED=true`; until then
+  `POST /remote/plan` and submitted jobs produce a dry-run plan (steps, tokens, estimated
+  cost) without calling the API. The `tinker` SDK is optional and imported only for live runs.
+
 ### Fixed
 
 - **Remote mode moved to RunPod's REST API v2.** RunPod has retired REST v1 and is retiring
