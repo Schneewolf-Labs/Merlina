@@ -846,3 +846,47 @@ class TestDpoLossMath:
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+class TestSetupWatchdog:
+    """A billing-blocked account never answers setup calls; the job must fail, not hang."""
+
+    def _hanging_sdk(self, log, hang):
+        import threading
+        mod = make_fake_sdk(log)
+        never = threading.Event()
+        Base = mod.ServiceClient
+
+        class Hanging(Base):
+            def get_server_capabilities(self):
+                if hang == "caps":
+                    never.wait()
+                return super().get_server_capabilities()
+
+            def create_lora_training_client(self, **kw):
+                if hang == "create":
+                    never.wait()
+                return super().create_lora_training_client(**kw)
+        mod.ServiceClient = Hanging
+        return mod
+
+    def _run(self, monkeypatch, hang):
+        log = []
+        monkeypatch.setitem(sys.modules, "tinker", self._hanging_sdk(log, hang))
+        jobs = FakeJobs()
+        settings = live_settings(live=True, cap=100.0)
+        settings.tinker_setup_timeout_seconds = 0.2
+        tk.run_training_tinker("j", make_config(), jobs, settings=settings,
+                               rows_loader=lambda c, u, t: ROWS, tokenizer_loader=lambda c: CharTokenizer())
+        return log, jobs
+
+    @pytest.mark.parametrize("hang", ["caps", "create"])
+    def test_unanswered_setup_call_fails_the_job(self, monkeypatch, hang):
+        log, jobs = self._run(monkeypatch, hang)
+        assert jobs.last("status") == "failed", jobs.updates
+        assert "didn't answer" in jobs.last("error") and "billing" in jobs.last("error")
+        assert not [e for e in log if e[0] in ("forward_backward", "optim_step")]
+
+    def test_errors_inside_the_watchdog_propagate(self):
+        with pytest.raises(ValueError, match="boom"):
+            tk._within(1, "x", lambda: (_ for _ in ()).throw(ValueError("boom")))

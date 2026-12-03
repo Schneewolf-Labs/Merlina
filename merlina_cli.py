@@ -471,6 +471,63 @@ def _serve(args: argparse.Namespace) -> int:
     return 0
 
 
+# ── tinker: get trained weights out of Tinker ───────────────────────────────
+
+def _tinker_rest():
+    from config import settings
+    from src.tinker_export import TinkerExportError, rest_client
+    try:
+        return rest_client(getattr(settings, "tinker_api_key", None))
+    except TinkerExportError as e:
+        print(f"error: {e}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def _tinker_ls(args: argparse.Namespace) -> int:
+    from src.tinker_export import list_runs
+
+    runs = list_runs(_tinker_rest())
+    if not runs:
+        print("Nothing stored on Tinker.")
+        return 0
+    total = 0
+    for run_id, cps in sorted(runs.items(), key=lambda kv: min(c.time for c in kv[1])):
+        size = sum(c.size_bytes for c in cps)
+        total += size
+        names = ", ".join(sorted(c.path.split("/", 3)[-1] for c in cps))
+        print(f"{run_id}  {min(c.time for c in cps)[:16]}  {size / 2**30:6.1f} GiB  "
+              f"{cps[0].base_model or '?'}  [{names}]")
+    print(f"{len(runs)} runs, {total / 2**30:.1f} GiB")
+    return 0
+
+
+def _tinker_export(args: argparse.Namespace) -> int:
+    from config import settings
+    from storage_tiers import StorageTierError, get_tier
+    from src.tinker_export import TinkerExportError, export_run
+
+    try:
+        tiers = [get_tier(name) for name in (args.to or ([] if args.hf_repo else ["internal", "external"]))]
+    except StorageTierError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    try:
+        result = export_run(
+            args.ref, name=args.name, out_dir=Path(args.out), tiers=tiers,
+            hf_repo=args.hf_repo, hf_private=not args.hf_public,
+            hf_token=getattr(settings, "hf_token", None), private=args.private,
+            delete=not args.keep_on_tinker, dry_run=args.dry_run, rest=_tinker_rest(), log=print)
+    except TinkerExportError as e:
+        print(f"error: {e} Nothing was deleted on Tinker.", file=sys.stderr)
+        return 1
+    print(f"adapter: {result.adapter_dir}")
+    for dest, uri in result.published.items():
+        print(f"  {'would publish' if result.dry_run else 'published'} {dest}: {uri}")
+    verb = "would delete" if result.dry_run else "deleted"
+    print(f"  {verb} {len(result.deleted)} Tinker checkpoints ({result.freed_bytes / 2**30:.1f} GiB)")
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="merlina",
@@ -613,6 +670,27 @@ def main(argv=None) -> int:
     rm_p.add_argument("--bucket", default=None, help=bucket_help)
     rm_p.add_argument("--yes", action="store_true", help="Actually delete (without it: preview)")
 
+    # ── tinker: export runs out of Tinker, then free its storage ─────────────
+    tk_parser = subparsers.add_parser(
+        "tinker", help="Export Tinker LoRA runs to the stores / Hub, then delete them on Tinker")
+    tk_sub = tk_parser.add_subparsers(dest="tk_command")
+    tk_sub.add_parser("ls", help="What this account stores on Tinker, by run")
+    tkx = tk_sub.add_parser(
+        "export", help="Download a run's training checkpoint, convert to PEFT, publish, verify, "
+                       "then delete the run's checkpoints on Tinker")
+    tkx.add_argument("ref", help="Run id or tinker://<run>/weights/<name> (default checkpoint: weights/final)")
+    tkx.add_argument("name", help="Model name: models/<name> in each tier, e.g. klecks/compact-thinking")
+    tkx.add_argument("--to", action="append", metavar="TIER",
+                     help="Storage tier to publish to; repeatable (default: internal and external, "
+                          "unless only --hf-repo is given)")
+    tkx.add_argument("--hf-repo", default=None, help="Also upload to this Hugging Face repo")
+    tkx.add_argument("--hf-public", action="store_true", help="Create the Hub repo public (default: private)")
+    tkx.add_argument("--private", action="store_true",
+                     help="Private model: refuse shared tiers and the Hub")
+    tkx.add_argument("--keep-on-tinker", action="store_true", help="Don't delete anything on Tinker")
+    tkx.add_argument("--out", default="models/tinker", help="Local working directory (default: models/tinker)")
+    tkx.add_argument("--dry-run", action="store_true", help="Show what would happen; download nothing")
+
     # ── config: .env maintenance ──────────────────────────────────────────────
     cfg_parser = subparsers.add_parser("config", help="Maintain the server's .env")
     cfg_sub = cfg_parser.add_subparsers(dest="cfg_command")
@@ -645,6 +723,14 @@ def main(argv=None) -> int:
         if args.md_command == "mirror":
             return _models_mirror(args)
         md_parser.print_help()
+        return 2
+
+    if args.command == "tinker":
+        if args.tk_command == "ls":
+            return _tinker_ls(args)
+        if args.tk_command == "export":
+            return _tinker_export(args)
+        tk_parser.print_help()
         return 2
 
     if args.command == "config":

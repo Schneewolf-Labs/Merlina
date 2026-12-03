@@ -201,6 +201,10 @@ class Settings(BaseSettings):
     # The cap is checked against the run's estimated upper-bound cost before any
     # API call, and a running estimate stops the run (state saved) at the cap.
     tinker_max_cost_usd: Optional[float] = None
+    # Seconds a live run waits for Tinker to list models / create the training
+    # client. A billing-blocked account never answers (the SDK retries 402s
+    # forever), so the job fails after this instead of hanging.
+    tinker_setup_timeout_seconds: float = 300
 
     # ==========================================
     # System Configuration

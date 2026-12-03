@@ -21,9 +21,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or can't be estimated, is refused before any API call. A running estimate stops training at
   the cap with state saved. A live run sends the tokenized training data to Thinking Machines.
   Tinker jobs interrupted by a server restart are marked failed on startup.
+- **`merlina tinker export` / `merlina tinker ls`.** Gets a Tinker run's weights out of Tinker
+  and stops paying to store them there: downloads the training checkpoint, converts it to a
+  PEFT adapter, publishes it as `models/<name>` to the internal (MinIO) and external (R2)
+  tiers and optionally a Hugging Face repo (private by default), verifies each destination by
+  sha256, and only then deletes all of the run's checkpoints on Tinker. Private models never
+  go to shared tiers or the Hub. `ls` lists stored checkpoints by run.
 
 ### Fixed
 
+- **Tinker runs no longer hang on a billing-blocked account.** Tinker returns 402 to training
+  calls and its SDK retries forever, so a live job sat in `loading_model`. Model listing and
+  client creation now time out after `TINKER_SETUP_TIMEOUT_SECONDS` (300) and fail the job.
 - **Remote mode moved to RunPod's REST API v2.** RunPod has retired REST v1 and is retiring
   GraphQL, which together handled every pod call and the GPU catalog. Pods are now created,
   polled, listed and terminated through `https://api.runpod.io/v2`, and GPU offers come from

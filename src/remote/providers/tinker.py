@@ -104,6 +104,10 @@ class TinkerCostCapExceeded(ProviderError):
     """A live run was refused before any API call: no cost cap, no estimate, or over the cap."""
 
 
+class TinkerUnresponsive(ProviderError):
+    """Tinker didn't answer a setup call in time (e.g. the account is billing-blocked)."""
+
+
 class TinkerStopped(Exception):
     """The run stopped early without an error: a user stop request, or the
     running cost guard (``reason`` then explains why; it lands on the job)."""
@@ -590,12 +594,46 @@ class TinkerProvider(ComputeProvider):
         return _import_tinker().ServiceClient(api_key=self._api_key)
 
 
-def check_model_hosted(service: Any, base_model: str) -> None:
+# A billing-blocked account gets HTTP 402 on training calls, and the SDK
+# retries those forever ("job is paused due to billing status");
+# ``APIFuture.result(timeout=...)`` doesn't bound it. So setup calls run on a
+# watchdog thread, and a run that can't start fails instead of hanging.
+SETUP_TIMEOUT_SECONDS = 300
+
+
+def _within(seconds: float, what: str, fn: Callable[[], Any]) -> Any:
+    """``fn()`` on a daemon thread; :class:`TinkerUnresponsive` if it takes longer than ``seconds``."""
+    import threading
+
+    box: Dict[str, Any] = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as e:  # re-raised on the caller's thread
+            box["error"] = e
+
+    worker = threading.Thread(target=run, name=f"tinker-{what}", daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise TinkerUnresponsive(
+            f"Tinker didn't answer '{what}' within {seconds:g}s. If the account is blocked for "
+            "billing, Tinker returns 402 and its SDK retries indefinitely: check "
+            "https://tinker.thinkingmachines.ai/billing/balance. Nothing was trained.")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def check_model_hosted(service: Any, base_model: str, timeout: float = SETUP_TIMEOUT_SECONDS) -> None:
     """Fail fast if Tinker doesn't host ``base_model`` (skipped if the listing is unavailable)."""
     try:
-        caps = service.get_server_capabilities()
+        caps = _within(timeout, "get_server_capabilities", service.get_server_capabilities)
         models = getattr(caps, "supported_models", None) or []
         names = {getattr(m, "model_name", None) or getattr(m, "name", None) or str(m) for m in models}
+    except TinkerUnresponsive:
+        raise   # no answer at all: the training calls won't get one either
     except Exception as e:  # deprecated/changed endpoint: don't block on the check itself
         logger.warning("Could not list Tinker models (%s); skipping the hosted-model check", e)
         return
@@ -963,13 +1001,14 @@ def run_training_tinker(
         # ---- first point where anything reaches Tinker ----
         types = _import_tinker().types
         service = provider.service_client()
-        check_model_hosted(service, config.base_model)
+        timeout = float(getattr(settings, "tinker_setup_timeout_seconds", None) or SETUP_TIMEOUT_SECONDS)
+        check_model_hosted(service, config.base_model, timeout)
         _set_status(job_manager, event_loop, job_id, "loading_model", 0.02, "Creating Tinker LoRA client")
-        training_client = service.create_lora_training_client(
+        training_client = _within(timeout, "create_lora_training_client", lambda: service.create_lora_training_client(
             base_model=config.base_model, rank=plan.lora["rank"], seed=int(config.seed),
             train_mlp=plan.lora["train_mlp"], train_attn=plan.lora["train_attn"],
             train_unembed=plan.lora["train_unembed"],
-        ).result()
+        ).result())
 
         _set_status(job_manager, event_loop, job_id, "loading_dataset", 0.05, "Tokenizing dataset")
         tokenizer = training_client.get_tokenizer()
