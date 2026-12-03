@@ -199,6 +199,9 @@ class PreflightValidator:
 
         details: Dict[str, Any] = {"provider": config.remote.provider}
 
+        if config.remote.provider == "tinker":
+            return self._check_tinker_config(config, settings, details)
+
         if config.remote.provider == "runpod" and not getattr(settings, "runpod_api_key", None):
             self.errors.append(
                 "Remote execution requires RUNPOD_API_KEY in the server's .env "
@@ -248,6 +251,74 @@ class PreflightValidator:
             except Exception as e:
                 self.errors.append(f"Base model '{config.base_model}': {e}")
 
+        return details
+
+    def _check_tinker_config(self, config: Any, settings: Any, details: Dict[str, Any]) -> Dict[str, Any]:
+        """Tinker is a hosted API: no instances, no artifact store, SFT/DPO only.
+
+        Datasets are tokenized on this machine, so local/uploaded sources are
+        fine; the base model must be one Tinker hosts (a HuggingFace id).
+        """
+        from src.remote.providers.tinker import (build_tinker_plan, check_tinker_compatible,
+                                                 format_usd, live_enabled, resolve_cost_cap)
+
+        problems = check_tinker_compatible(config)
+        self.errors.extend(problems)
+        if is_local_model_path(config.base_model) or str(config.base_model).startswith("store:"):
+            self.errors.append(
+                f"Base model '{config.base_model}' is not a HuggingFace id. Tinker trains "
+                "only the base models it hosts."
+            )
+        live = details["live_enabled"] = live_enabled(settings)
+        cap, cap_source = resolve_cost_cap(config, settings)
+        details["cost_cap_usd"], details["cost_cap_source"] = cap, cap_source
+        plan = build_tinker_plan(config, settings=settings) if not problems else None
+        if plan is not None:
+            details["est_cost_usd_upper"] = plan.est_cost_usd_upper
+            details["tokens_exact"] = plan.tokens_exact
+
+        if not live:
+            self.warnings.append(
+                "Tinker live runs are disabled (TINKER_LIVE_ENABLED is not set): this job "
+                "will record a dry-run plan and stop without calling the Tinker API."
+            )
+            return details
+
+        if not getattr(settings, "tinker_api_key", None):
+            self.errors.append("Tinker runs require TINKER_API_KEY in the server's .env.")
+        if cap is None:
+            self.errors.append(
+                "Live Tinker runs need a cost cap: set remote.max_cost_usd on the job or "
+                "TINKER_MAX_COST_USD in the server's .env. Without one the run is refused."
+            )
+        elif plan is not None:
+            cap_text = f"{format_usd(cap)} cost cap ({cap_source} setting)"
+            if plan.pricing is None:
+                self.errors.append(
+                    f"No Tinker list price is known for '{config.base_model}', so the {cap_text} "
+                    "can't be enforced and a live run is refused."
+                )
+            elif plan.est_cost_usd_upper is None:
+                self.warnings.append(
+                    f"Tinker cost can't be estimated from the config alone; the job tokenizes the "
+                    f"dataset first and is refused if the estimate exceeds the {cap_text} or "
+                    "can't be computed."
+                )
+            elif plan.est_cost_usd_upper > cap:
+                self.errors.append(
+                    f"Estimated Tinker cost up to {format_usd(plan.est_cost_usd_upper)} exceeds the "
+                    f"{cap_text}. Raise the cap or shrink the run (max_samples, num_epochs, max_length)."
+                )
+            else:
+                self.warnings.append(
+                    f"Estimated Tinker cost up to {format_usd(plan.est_cost_usd_upper)}"
+                    f"{'' if plan.tokens_exact else ' (every row at max_length)'}, within the "
+                    f"{cap_text}. The run stops with state saved if its running estimate reaches the cap."
+                )
+        self.warnings.append(
+            "Live Tinker run: the tokenized training data (prompts and responses) is sent to "
+            "Thinking Machines' servers, and the trained weights stay there."
+        )
         return details
 
     def _check_diffusion_config(self, config: Any) -> Dict[str, Any]:

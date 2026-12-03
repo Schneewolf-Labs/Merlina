@@ -113,6 +113,70 @@ choice: the trained adapter is a few GB, while merged weights would be
 - Spot/interruptible instances aren't used yet (no mid-run resume).
 - Configure via API/config JSON — the form UI is a follow-up.
 
+## Tinker (hosted LoRA training) — SFT and DPO, dry run first
+
+`remote.provider: "tinker"` sends the job to
+[Tinker](https://tinker-docs.thinkingmachines.ai/) (Thinking Machines Lab)
+instead of renting a GPU. Tinker hosts the base models and the trainer;
+Merlina loads, formats and tokenizes your dataset **locally** and drives
+the run with `forward_backward` / `optim_step` calls. There is no instance,
+so the GPU, disk, merge and artifact-store settings above don't apply, and
+local/uploaded datasets work without S3.
+
+```bash
+# .env
+TINKER_API_KEY=tml-...
+TINKER_LIVE_ENABLED=false   # default: dry runs only, no API calls
+TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless the job sets one)
+```
+
+> **Your training data leaves this machine on a live run.** Tokenizing
+> happens locally, but every training example (prompt and response tokens,
+> including uploaded and private datasets) is sent to Thinking Machines'
+> servers to train on, and the trained weights stay there. Dry runs send
+> nothing. Don't run data on Tinker that you aren't allowed to share with a
+> third-party processor.
+
+- **Modes:** `sft` and `dpo` only. ORPO, SimPO, CPO, IPO, KTO, full
+  fine-tuning (`use_lora: false`) and 4-bit (`use_4bit: true` — set it to
+  `false`) are rejected with an explanation.
+- **Dry run:** `POST /remote/plan` with `remote.provider: "tinker"` returns
+  the model, mode, LoRA mapping, step count, token budget and an estimated
+  cost from Tinker's list prices. It never calls Tinker. Submitting a job
+  while `TINKER_LIVE_ENABLED` is off tokenizes the dataset with the model's
+  HuggingFace tokenizer, stores an exact plan in the job's
+  `metrics.tinker_plan`, and stops.
+- **Live run:** set `TINKER_LIVE_ENABLED=true`. Weights stay in Tinker; the
+  job records `tinker://` paths for the saved state (resumable) and the
+  sampler weights in `metrics.tinker`. Download them with
+  `tinker checkpoint download <path>`.
+- **Cost cap (required for live runs):** set `remote.max_cost_usd` on the
+  job, or `TINKER_MAX_COST_USD` in `.env` as the default (the job value
+  wins, in either direction). Live runs **fail closed**: with no cap at
+  all, the job fails before anything is sent to Tinker. Before any API
+  call, Merlina tokenizes the dataset with the HuggingFace tokenizer and
+  refuses the run if the plan's upper-bound estimate (`est_cost_usd_upper`)
+  exceeds the cap. It also refuses if no estimate is possible: an unpriced
+  model, or a tokenizer that won't load with `dataset.max_samples` unset.
+  The estimate is checked again with Tinker's own token counts before the
+  first step. During training a running estimate (same prices and formula)
+  stops the run before any step that would pass the cap; state is saved
+  and the job ends `stopped` with the reason. The plan (`POST /remote/plan`,
+  `metrics.tinker_plan`) shows `cost_cap_usd`, `cost_cap_source` and
+  `cost_check`. Preflight reports the same. These are estimates from list
+  prices (short-context tier). Tinker bills from its own meter, so treat
+  the cap as a guard rail and also set a limit in Tinker's console.
+- **Restarts:** a Tinker run is driven from inside the Merlina process. If
+  the server restarts mid-run, the job is marked `failed` on startup.
+  Whatever state was saved may still exist under its `tinker://` paths.
+- DPO follows the tinker-cookbook recipe: the reference policy is a frozen
+  snapshot of the initial weights, scored once per sequence; the loss runs
+  through `forward_backward_custom` (allow up to ~1.5x the SFT train cost;
+  the plan's `est_cost_usd_upper` includes this).
+- `target_modules` map coarsely onto Tinker's switches (attention / MLP /
+  unembed); `lora_alpha`, `modules_to_save` other than `lm_head`, evals and
+  `push_to_hub` are not applied (the plan lists every ignored setting).
+
 ## How it works (one paragraph)
 
 The control plane builds the plan, creates the instance with the job

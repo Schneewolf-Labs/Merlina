@@ -606,6 +606,17 @@ no form UI yet — `form_config.js` emits `remote: null`).
 - `providers/` — `ComputeProvider` ABC + `RunPodProvider` (REST API v2
   for pods and the GPU catalog; v1 and GraphQL are retired; defensive parsing). Termination is idempotent and always attempted in a
   `finally` (opt-out: `remote.keep_instance_on_failure`).
+- `providers/tinker.py` — Tinker (Thinking Machines Lab) is a hosted LoRA
+  API, not an instance rental, so it does **not** go through the
+  orchestrator: `_make_training_callback` routes `remote.provider="tinker"`
+  to `run_training_tinker`, and `/remote/plan` returns `build_tinker_plan`.
+  SFT/DPO only. `TinkerProvider.service_client()` is the single gate to the
+  paid API and refuses unless `TINKER_LIVE_ENABLED=true` and
+  `TINKER_API_KEY` are set; the `tinker` SDK is lazily imported. Live runs
+  fail closed on cost: no cap (`remote.max_cost_usd`, else
+  `TINKER_MAX_COST_USD`), no estimate, or estimate over the cap → refused
+  before `service_client()`; `_train_loop` stops at the cap with state saved.
+  Tests (`tests/test_remote_provider_tinker.py`) fake the SDK — never call it.
 - `orchestrator.py` — `run_training_remote(...)`, the remote sibling of
   `run_training_sync` (dispatched in `_make_training_callback`). Polls the
   worker, mirrors status/metrics into JobManager + WebSockets, enforces
