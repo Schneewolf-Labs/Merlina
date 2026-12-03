@@ -148,8 +148,28 @@ TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless th
   `metrics.tinker_plan`, and stops.
 - **Live run:** set `TINKER_LIVE_ENABLED=true`. Weights stay in Tinker; the
   job records `tinker://` paths for the saved state (resumable) and the
-  sampler weights in `metrics.tinker`. Download them with
-  `tinker checkpoint download <path>`.
+  sampler weights in `metrics.tinker`. Get them out with
+  `merlina tinker export` (below).
+- **Exporting and freeing Tinker storage:** Tinker bills for storing
+  checkpoints (USD 0.10 per GB-month as of 2026-12, about 5.5 GiB per
+  Inkling-2-Mini LoRA run). `merlina tinker export <run id | tinker://...> <name>`
+  downloads the run's training checkpoint (`weights/final` unless you name
+  another), converts it to a PEFT adapter with tinker-cookbook, publishes it
+  as `models/<name>` to the `internal` and `external` tiers (or the tiers
+  you pick with `--to`) and, with `--hf-repo`, to a Hugging Face repo
+  (private unless `--hf-public`). It checks every destination's files
+  against local sha256s, and only then deletes **all** of the run's
+  checkpoints on Tinker (`--keep-on-tinker` skips that). If anything fails,
+  nothing is deleted. `--private` (or a private-marker name) refuses shared
+  tiers and the Hub. `--dry-run` shows the plan. `merlina tinker ls` lists
+  what the account stores on Tinker, by run. It needs `pip install tinker
+  tinker-cookbook`. Downloading a training checkpoint starts a Tinker
+  session, so it fails (after a timeout) while the account is blocked for
+  billing; listing and deleting still work then.
+- **Billing-blocked accounts:** Tinker answers training calls with HTTP 402
+  and its SDK retries them forever. A live run waits
+  `TINKER_SETUP_TIMEOUT_SECONDS` (300) for model listing and client
+  creation, then fails with a pointer to the billing page.
 - **Cost cap (required for live runs):** set `remote.max_cost_usd` on the
   job, or `TINKER_MAX_COST_USD` in `.env` as the default (the job value
   wins, in either direction). Live runs **fail closed**: with no cap at

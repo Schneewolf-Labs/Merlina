@@ -617,6 +617,13 @@ no form UI yet — `form_config.js` emits `remote: null`).
   `TINKER_MAX_COST_USD`), no estimate, or estimate over the cap → refused
   before `service_client()`; `_train_loop` stops at the cap with state saved.
   Tests (`tests/test_remote_provider_tinker.py`) fake the SDK — never call it.
+  Setup calls run under a watchdog (`_within`): a billing-blocked account
+  gets 402s the SDK retries forever.
+- `src/tinker_export.py` (CLI `merlina tinker export|ls`) — Tinker run ->
+  cookbook download + PEFT conversion -> `models/<name>` on storage tiers
+  (`S3ArtifactStore` with each tier's own fs) and/or the Hub -> verify by
+  sha256 -> delete every checkpoint of the run on Tinker. Nothing is
+  deleted unless every destination verified. Tests fake REST/S3/Hub.
 - `orchestrator.py` — `run_training_remote(...)`, the remote sibling of
   `run_training_sync` (dispatched in `_make_training_callback`). Polls the
   worker, mirrors status/metrics into JobManager + WebSockets, enforces
