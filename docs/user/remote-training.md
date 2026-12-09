@@ -156,10 +156,18 @@ TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless th
   `"tokenizer"`, a tokenizer with no chat template, or a template that fails
   on a row, **fails the job**; there is no fallback to plain text. Choose
   `format_type: "raw"` for pre-rendered text. After the Tinker training
-  client is created, its tokenizer is compared with the HF one on a fixed
-  probe and on rendered training rows; any difference fails the run before
-  step 1 (if Tinker's tokenizer can't be loaded, the plan records that the
-  check was skipped). The plan's `rendering` block shows the tokenizer,
+  client is created, its tokenizer is cross-checked against the HF one
+  before step 1, in two parts. **Plain text:** a fixed probe string and the
+  text between special tokens in the first rendered rows must encode to the
+  same ids. **Special tokens:** every special token the template renders
+  must map to the same id, via Tinker's lookup (`encode_special`, tried with
+  the full `<|...|>` string and then the bare name, or
+  `convert_tokens_to_ids`). Whole rendered strings are not compared, because
+  Tinker's tokenizers for `thinkingmachines/*` models encode special-token
+  *strings* as plain text. Any difference fails the run. If Tinker's
+  tokenizer has no special-token lookup, the special-token part is skipped
+  with a plan warning; if it can't be loaded at all, the whole check is
+  skipped with a warning. The plan's `rendering` block shows the tokenizer,
   format, effort and the parity result.
 - **Reasoning effort:** `dataset.format.reasoning_effort` is passed to the
   chat template as `reasoning_effort` (format `"tokenizer"` only). Inkling's
@@ -209,9 +217,14 @@ TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless th
   with HTTP 402 (or 429) and its SDK may retry them forever. A live run waits
   `TINKER_SETUP_TIMEOUT_SECONDS` (300) for model listing and client
   creation, and `TINKER_STEP_TIMEOUT_SECONDS` (1800) for each training call
-  (`forward_backward`, `optim_step`, reference scoring, saves), then fails
-  with a pointer to the billing page instead of hanging. A 402 that does
-  surface as an error is reported as "billing blocked".
+  (`forward_backward`, `optim_step`, reference scoring, saves), then stops
+  waiting with a pointer to the billing page. When a training step times
+  out, Merlina tries one `save_state` (120 s timeout): if Tinker answers,
+  the job ends `stopped` with the state path in `metrics.tinker`, like a
+  user stop; if not, it ends `failed`. A timed-out call can't be cancelled:
+  it leaves one blocked daemon thread in the server until the SDK gives up
+  or the server restarts. A 402 that does surface as an error is reported
+  as "billing blocked".
 - **Cost cap (required for live runs):** set `remote.max_cost_usd` on the
   job, or `TINKER_MAX_COST_USD` in `.env` as the default (the job value
   wins, in either direction). Live runs **fail closed**: with no cap at

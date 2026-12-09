@@ -131,6 +131,12 @@ class TinkerCostCapExceeded(ProviderError):
 class TinkerUnresponsive(ProviderError):
     """Tinker didn't answer a call in time (e.g. the account is billing-blocked or rate-limited)."""
 
+    def __init__(self, message: str = "", *, what: Optional[str] = None,
+                 seconds: Optional[float] = None):
+        super().__init__(message)
+        self.what = what
+        self.seconds = seconds
+
 
 class TinkerTokenizerMismatch(ProviderError):
     """The local HF tokenizer and Tinker's tokenizer disagree on token ids."""
@@ -597,7 +603,7 @@ def build_sequence(prompt_ids: Sequence[int], completion_ids: Sequence[int],
     from src.prompt_budget import _grimoire_mode, _truncate, resolve_prompt_budget
 
     p, c = list(prompt_ids), list(completion_ids)
-    budget = prompt_budget or resolve_prompt_budget(len(c), max_length, None)
+    budget = prompt_budget if prompt_budget is not None else resolve_prompt_budget(len(c), max_length, None)
     p = _truncate(p, budget, bos_token_id, _grimoire_mode(prompt_truncation))
     full = (p + c)[:max_length]
     truncated = len(full) < len(prompt_ids) + len(completion_ids)
@@ -738,6 +744,9 @@ SETUP_TIMEOUT_SECONDS = 300
 # Training calls (forward_backward, optim_step, reference scoring, saves) get
 # the same treatment: a 402/429 the SDK keeps retrying must not hang the job.
 STEP_TIMEOUT_SECONDS = 1800
+# After a training call times out, one save_state is attempted under this
+# shorter timeout so the steps already taken aren't lost.
+RESCUE_SAVE_TIMEOUT_SECONDS = 120
 
 _BILLING_URL = "https://tinker.thinkingmachines.ai/billing/balance"
 _NOTHING_TRAINED = "Nothing was trained."
@@ -760,10 +769,12 @@ def _within(seconds: float, what: str, fn: Callable[[], Any], *,
     worker.start()
     worker.join(seconds)
     if worker.is_alive():
+        # The worker can't be cancelled: it stays blocked (one daemon thread per
+        # timed-out call) until the SDK gives up or the process exits.
         raise TinkerUnresponsive(
             f"Tinker didn't answer '{what}' within {seconds:g}s. If the account is blocked for "
             "billing (HTTP 402) or rate-limited (429), its SDK retries indefinitely: check "
-            f"{_BILLING_URL}. {consequence}")
+            f"{_BILLING_URL}. {consequence}", what=what, seconds=seconds)
     if "error" in box:
         raise box["error"]
     return box.get("value")
@@ -1128,7 +1139,7 @@ def load_formatted_rows(config: Any, uploaded_datasets: Optional[dict], tokenize
     strict mode: a missing template, or one that fails on a row, is an error
     rather than a silent fallback to plain concatenated text.
     """
-    from dataset_handlers import DatasetPipeline, get_formatter
+    from dataset_handlers import DatasetPipeline, formatter_options, get_formatter
     from dataset_handlers.factory import create_loader_from_config
 
     ds = config.dataset
@@ -1143,10 +1154,7 @@ def load_formatted_rows(config: Any, uploaded_datasets: Optional[dict], tokenize
     fmt = ds.format.format_type
     formatter = get_formatter(format_type=fmt, custom_templates=ds.format.custom_templates,
                               tokenizer=tokenizer if fmt == "tokenizer" else None,
-                              enable_thinking=getattr(ds.format, "enable_thinking", None),
-                              auto_detect_thinking=getattr(ds.format, "auto_detect_thinking", True),
-                              reasoning_effort=getattr(ds.format, "reasoning_effort", None),
-                              strict=True)
+                              **formatter_options(ds.format), strict=True)
     pipeline = DatasetPipeline(
         loader=loader,
         formatter=formatter,
@@ -1222,25 +1230,154 @@ TOKENIZER_PROBE = ("Merlina tokenizer probe: 12345 + 6789 = 19134.\n\tdef f(x):\
                    "# Ünïcødé, 漢字, emoji 🙂 and  double  spaces.")
 
 
-def check_tokenizer_parity(local: Any, remote: Any, samples: Sequence[str] = ()) -> int:
-    """Raise :class:`TinkerTokenizerMismatch` unless both tokenizers give the same ids.
+@dataclass
+class ParityResult:
+    """What :func:`check_tokenizer_parity` compared (it raises on any mismatch)."""
+    plain_segments: int
+    special_tokens: int
+    special_check: str          # "matched" or "skipped: <why>"
 
-    ``samples`` should be rendered training text (template special tokens
-    included); the fixed :data:`TOKENIZER_PROBE` is always checked too.
-    Returns the number of strings compared.
+    def summary(self) -> str:
+        return (f"plain text matched ({self.plain_segments} segments); "
+                f"special tokens {self.special_check}")
+
+
+def _special_strings(tokenizer: Any) -> List[str]:
+    """The special-token strings a (HF) tokenizer knows, longest first."""
+    found: set = set()
+    decoder = getattr(tokenizer, "added_tokens_decoder", None)
+    if isinstance(decoder, dict):
+        for tok in decoder.values():
+            content = getattr(tok, "content", None)
+            if content and getattr(tok, "special", True):
+                found.add(str(content))
+    for tok in getattr(tokenizer, "all_special_tokens", None) or []:
+        if tok:
+            found.add(str(tok))
+    return sorted(found, key=len, reverse=True)
+
+
+def split_special(text: str, specials: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """Split ``text`` on special-token strings: ``(plain_segments, specials_found)``."""
+    import re
+    if not specials:
+        return ([text] if text else []), []
+    pattern = re.compile("(" + "|".join(re.escape(t) for t in specials) + ")")
+    plain: List[str] = []
+    found: List[str] = []
+    for i, part in enumerate(pattern.split(text)):
+        if not part:
+            continue
+        (found if i % 2 else plain).append(part)
+    return plain, found
+
+
+def _local_special_id(tokenizer: Any, token: str) -> Optional[int]:
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert):
+        try:
+            value = convert(token)
+            if isinstance(value, int):
+                return value
+        except Exception:
+            pass
+    ids = _encode(tokenizer, token)
+    return ids[0] if len(ids) == 1 else None
+
+
+def _encode_special(fn: Callable[[str], int], token: str) -> int:
+    """``encode_special`` by the full string, else by bare name.
+
+    tml tokenizers name control tokens without their delimiters
+    (``"message_user"`` for ``<|message_user|>``).
     """
-    texts = [TOKENIZER_PROBE] + [t for t in samples if t]
-    for n, text in enumerate(texts):
+    try:
+        return int(fn(token))
+    except Exception:
+        if token.startswith("<|") and token.endswith("|>") and len(token) > 4:
+            return int(fn(token[2:-2]))
+        raise
+
+
+def _remote_special_lookup(tokenizer: Any) -> Tuple[Optional[Callable[[str], int]], str]:
+    """How Tinker's tokenizer maps a special-token string to its id, if it can.
+
+    Tinker's tml tokenizers (thinkingmachines/* models) encode text with
+    ``encode_ordinary``, so special-token strings are *not* recognized in
+    ``encode()``; they expose ``encode_special`` instead (on the tokenizer or
+    on its ``tml_tokenizer``). HF tokenizers have ``convert_tokens_to_ids``.
+    """
+    for owner, label in ((tokenizer, "encode_special"),
+                         (getattr(tokenizer, "tml_tokenizer", None), "tml_tokenizer.encode_special")):
+        fn = getattr(owner, "encode_special", None) if owner is not None else None
+        if callable(fn):
+            return (lambda t, fn=fn: _encode_special(fn, t)), label
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert):
+        return (lambda t: int(convert(t))), "convert_tokens_to_ids"
+    return None, "no special-token lookup on Tinker's tokenizer"
+
+
+def _mismatch(what: str, a: List[int], b: List[int]) -> TinkerTokenizerMismatch:
+    i = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    return TinkerTokenizerMismatch(
+        f"The local HuggingFace tokenizer and Tinker's tokenizer disagree on {what}: "
+        f"{len(a)} vs {len(b)} tokens, first difference at token {i} "
+        f"(local {a[i:i + 5]} vs Tinker {b[i:i + 5]}). Training on these ids would not "
+        "match what the model sees; nothing was trained.")
+
+
+def check_tokenizer_parity(local: Any, remote: Any, samples: Sequence[str] = ()) -> ParityResult:
+    """Raise :class:`TinkerTokenizerMismatch` unless both tokenizers agree.
+
+    Two separate checks, because Tinker's tokenizers for some models encode
+    special-token *strings* as plain text (``encode_ordinary``) while the HF
+    tokenizer maps them to single ids, so whole rendered strings can't be
+    compared directly:
+
+    1. **Plain text.** ``samples`` (rendered training text) are split on the
+       local tokenizer's special-token strings; every plain segment, and the
+       fixed :data:`TOKENIZER_PROBE`, must encode to the same ids on both.
+    2. **Special tokens.** Each special token found in the samples must map
+       to the same id: local ``convert_tokens_to_ids`` vs Tinker's
+       ``encode_special`` / ``tml_tokenizer.encode_special`` /
+       ``convert_tokens_to_ids``. If Tinker's tokenizer has none of those,
+       this part is skipped (reported in ``special_check``).
+    """
+    specials = _special_strings(local)
+    segments: List[Tuple[str, str]] = [("the fixed probe string", TOKENIZER_PROBE)]
+    seen_specials: List[str] = []
+    for n, text in enumerate([t for t in samples if t], start=1):
+        plain, found = split_special(text, specials)
+        segments += [(f"plain text of rendered training sample {n}", seg) for seg in plain]
+        for token in found:
+            if token not in seen_specials:
+                seen_specials.append(token)
+
+    for what, text in segments:
         a, b = _encode(local, text), _encode(remote, text)
         if a != b:
-            i = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-            what = "the fixed probe string" if n == 0 else f"rendered training sample {n}"
+            raise _mismatch(what, a, b)
+
+    if not seen_specials:
+        return ParityResult(len(segments), 0, "skipped: no special tokens in the samples")
+    lookup, how = _remote_special_lookup(remote)
+    if lookup is None:
+        return ParityResult(len(segments), 0, f"skipped: {how}")
+    for token in seen_specials:
+        mine = _local_special_id(local, token)
+        try:
+            theirs = lookup(token)
+        except Exception as e:
             raise TinkerTokenizerMismatch(
-                f"The local HuggingFace tokenizer and Tinker's tokenizer disagree on {what}: "
-                f"{len(a)} vs {len(b)} tokens, first difference at token {i} "
-                f"(local {a[i:i + 5]} vs Tinker {b[i:i + 5]}). Training on these ids would not "
-                "match what the model sees; nothing was trained.")
-    return len(texts)
+                f"Tinker's tokenizer doesn't know the special token {token!r} the chat template "
+                f"renders ({how}: {e}); nothing was trained.") from e
+        if mine != theirs:
+            raise TinkerTokenizerMismatch(
+                f"The local HuggingFace tokenizer and Tinker's tokenizer give the special token "
+                f"{token!r} different ids (local {mine} vs Tinker {theirs}, via {how}); nothing "
+                "was trained.")
+    return ParityResult(len(segments), len(seen_specials), f"matched ({len(seen_specials)} via {how})")
 
 
 def _parity_samples(rows: Sequence[Dict[str, Any]], limit: int = 2) -> List[str]:
@@ -1363,9 +1500,13 @@ def run_training_tinker(
                 f"from the HuggingFace tokenizer for '{hf_model_id(config.base_model)}'.")
             logger.warning("Tinker job %s: tokenizer parity not checked: %s", job_id, e)
         else:
-            compared = check_tokenizer_parity(prepared.tokenizer, tinker_tokenizer,
-                                              _parity_samples(prepared.rows))
-            plan.rendering["tokenizer_parity"] = f"matched ({compared} probes)"
+            parity = check_tokenizer_parity(prepared.tokenizer, tinker_tokenizer,
+                                            _parity_samples(prepared.rows))
+            plan.rendering["tokenizer_parity"] = parity.summary()
+            if parity.special_check.startswith("skipped"):
+                plan.warnings.append(
+                    f"Tokenizer cross-check: plain text matched, but special-token ids were not "
+                    f"compared ({parity.special_check}).")
         job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict()})
         examples = prepared.examples
 
@@ -1382,6 +1523,7 @@ def run_training_tinker(
         stopped = False
         stop_reason: Optional[str] = None
         cost: Dict[str, float] = {"spent_usd": 0.0}
+        rescued_state: Any = None
         try:
             _train_loop(types=types, training_client=training_client, examples=examples, plan=plan,
                         config=config, job_id=job_id, job_manager=job_manager,
@@ -1389,9 +1531,25 @@ def run_training_tinker(
                         step_timeout=step_timeout)
         except TinkerStopped as stop:
             stopped, stop_reason = True, stop.reason
+        except TinkerUnresponsive as hung:
+            # Like a user stop: keep the steps already taken if Tinker still answers a save.
+            _set_status(job_manager, event_loop, job_id, "saving", None,
+                        "Tinker stopped answering; trying to save state")
+            try:
+                rescued_state = _result(training_client.save_state(name=config.output_name),
+                                        RESCUE_SAVE_TIMEOUT_SECONDS, "save_state (after the hang)",
+                                        "The training state was not saved.")
+            except Exception as save_error:
+                logger.warning("Tinker job %s: rescue save failed: %s", job_id, save_error)
+                raise hung
+            stopped = True
+            stop_reason = (f"Tinker didn't answer '{hung.what}' within {hung.seconds:g}s (billing "
+                           f"blocked or rate-limited? check {_BILLING_URL}). The run was stopped "
+                           "there.")
 
         _set_status(job_manager, event_loop, job_id, "saving", 0.92, "Saving weights on Tinker")
-        state = save_wait(training_client.save_state(name=config.output_name), "save_state")
+        state = rescued_state if rescued_state is not None else \
+            save_wait(training_client.save_state(name=config.output_name), "save_state")
         result: Dict[str, Any] = {"state_path": getattr(state, "path", None),
                                   "est_cost_usd_spent": round(cost["spent_usd"], 6)}
         if not stopped:
@@ -1401,7 +1559,7 @@ def run_training_tinker(
         job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict(), "tinker": result})
         if stop_reason:
             _set_status(job_manager, event_loop, job_id, "stopped", None,
-                        "Stopped at the cost cap; Tinker state saved for resume",
+                        "Stopped early; Tinker state saved for resume",
                         error=stop_reason + " Tinker state was saved for resume.")
         elif stopped:
             _set_status(job_manager, event_loop, job_id, "stopped", None,

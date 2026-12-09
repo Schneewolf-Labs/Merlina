@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import merlina
 from dataset_handlers import ChatTemplateError, get_formatter
+from dataset_handlers import formatter_options as tk_formatter_options
 from src.prompt_budget import DEFAULT_PROMPT_TRUNCATION, encode_prompt_response_keep_end
 from src.remote.providers import ProviderError
 from src.remote.providers import tinker as tk
@@ -54,6 +55,13 @@ class TemplateTokenizer:
 
     def __init__(self):
         self.calls = []
+
+    @property
+    def all_special_tokens(self):
+        return list(self.SPECIALS)
+
+    def convert_tokens_to_ids(self, token):
+        return 1000 + self.SPECIALS.index(token)
 
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False,
                             enable_thinking=None, **kwargs):
@@ -248,13 +256,36 @@ class TestLiveMatchesDryRun:
         assert got == expected
         assert all(1000 in seq and 1001 in seq for seq in got)          # role tokens present
         assert all(seq[-1] == 1005 for seq in got)                       # ends with the end token
-        assert live["rendering"]["tokenizer_parity"].startswith("matched")
+        assert live["rendering"]["tokenizer_parity"] == (
+            "plain text matched (17 segments); special tokens matched (6 via convert_tokens_to_ids)")
 
-    def test_tokenizer_parity_mismatch_fails(self, monkeypatch):
-        log, sent, jobs, _ = self._run(monkeypatch, live=True, tinker_tokenizer=CharTokenizer())
+    def test_tml_style_tokenizer_passes(self, monkeypatch):
+        # Like Tinker's tml tokenizers: special-token strings encode as plain text,
+        # special ids come from tml_tokenizer.encode_special. Must not fail the run.
+        log, sent, jobs, _ = self._run(monkeypatch, live=True, tinker_tokenizer=TmlStyleTokenizer())
+        assert jobs.last("status") == "completed", jobs.updates
+        parity = jobs.last("metrics")["tinker_plan"]["rendering"]["tokenizer_parity"]
+        assert "plain text matched" in parity and "via tml_tokenizer.encode_special" in parity
+
+    def test_plain_text_mismatch_fails(self, monkeypatch):
+        log, sent, jobs, _ = self._run(monkeypatch, live=True, tinker_tokenizer=DigitShiftTokenizer())
         assert jobs.last("status") == "failed", jobs.updates
-        assert "disagree" in jobs.last("error")
+        assert "disagree on the fixed probe string" in jobs.last("error")
         assert not sent and not [e for e in log if e[0] == "optim_step"]
+
+    def test_special_id_mismatch_fails(self, monkeypatch):
+        log, sent, jobs, _ = self._run(monkeypatch, live=True, tinker_tokenizer=TmlStyleTokenizer(offset=2000))
+        assert jobs.last("status") == "failed", jobs.updates
+        assert "different ids" in jobs.last("error") and "<|" in jobs.last("error")
+        assert not sent
+
+    def test_no_special_lookup_is_a_plan_note(self, monkeypatch):
+        # Plain text agrees, but Tinker's tokenizer offers no way to look up special ids.
+        log, sent, jobs, _ = self._run(monkeypatch, live=True, tinker_tokenizer=CharTokenizer())
+        assert jobs.last("status") == "completed", jobs.updates
+        plan = jobs.last("metrics")["tinker_plan"]
+        assert "special tokens skipped" in plan["rendering"]["tokenizer_parity"]
+        assert any("special-token ids were not compared" in w for w in plan["warnings"])
 
     def test_unavailable_tinker_tokenizer_is_a_warning(self, monkeypatch):
         err = ImportError("tml_tokenizers is not installed")
@@ -266,15 +297,35 @@ class TestLiveMatchesDryRun:
 
     def test_parity_helper(self):
         tok = TemplateTokenizer()
-        assert tk.check_tokenizer_parity(tok, TemplateTokenizer(), ["<|message_user|>hi"]) == 2
-        # identical on plain text (the fixed probe passes), different on special tokens
-        with pytest.raises(tk.TinkerTokenizerMismatch, match="rendered training sample 1"):
-            tk.check_tokenizer_parity(_SpecialBlind(), tok, ["<|message_user|>hi"])
+        result = tk.check_tokenizer_parity(tok, TemplateTokenizer(), ["<|message_user|>hi<|end_message|>"])
+        assert result.plain_segments == 2 and result.special_tokens == 2
+        assert result.special_check.startswith("matched")
+        result = tk.check_tokenizer_parity(tok, TmlStyleTokenizer(), ["<|message_user|>hi"])
+        assert result.special_check == "matched (1 via tml_tokenizer.encode_special)"
+
+    def test_split_special(self):
+        plain, found = tk.split_special("<|a|>x<|b|><|a|>yz", ["<|a|>", "<|b|>"])
+        assert plain == ["x", "yz"] and found == ["<|a|>", "<|b|>", "<|a|>"]
 
 
-class _SpecialBlind(TemplateTokenizer):
-    """Same ids as TemplateTokenizer except it doesn't know special tokens."""
-    SPECIALS = []
+class TmlStyleTokenizer(CharTokenizer):
+    """Tinker's tml tokenizer shape: encode() treats special-token strings as text."""
+
+    def __init__(self, offset=1000):
+        bare = [t[2:-2] for t in TemplateTokenizer.SPECIALS]       # tml names: no <| |>
+
+        def encode_special(name):
+            if name not in bare:
+                raise ValueError(f"Special token not found: {name}")
+            return offset + bare.index(name)
+        self.tml_tokenizer = SimpleNamespace(encode_special=encode_special)
+
+
+class DigitShiftTokenizer(CharTokenizer):
+    """Disagrees with the local tokenizer on plain text (digits)."""
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(c) + (1 if c.isdigit() else 0) for c in text]
 
 
 # ---------------------------------------------------------------- 2. suffixed ids
@@ -380,11 +431,11 @@ class TestFreeTier:
 # ---------------------------------------------------------------- 3. timeouts, 402
 
 class HangingClient(FakeTrainingClient):
-    hang = None
+    hang = ()                       # call names whose futures never resolve
     never = threading.Event()
 
     def _maybe(self, name, value):
-        if self.hang == name:
+        if name in self.hang:
             return SimpleNamespace(result=lambda: self.never.wait())
         return value
 
@@ -399,14 +450,14 @@ class HangingClient(FakeTrainingClient):
 
 
 class TestTimeoutsAndBilling:
-    def _run(self, monkeypatch, hang=None, error=None, mode="sft"):
+    def _run(self, monkeypatch, hang=(), error=None, mode="sft"):
         log = []
         mod = make_fake_sdk(log)
         Base = mod.ServiceClient
 
         class Client(HangingClient):
             pass
-        Client.hang = hang
+        Client.hang = tuple(hang)
 
         class Service(Base):
             def create_lora_training_client(self, **kw):
@@ -415,6 +466,7 @@ class TestTimeoutsAndBilling:
                 return _Future(Client(log))
         mod.ServiceClient = Service
         monkeypatch.setitem(sys.modules, "tinker", mod)
+        monkeypatch.setattr(tk, "RESCUE_SAVE_TIMEOUT_SECONDS", 0.2)
         jobs = FakeJobs()
         settings = live_settings(live=True, cap=100.0)
         settings.tinker_step_timeout_seconds = 0.2
@@ -422,12 +474,28 @@ class TestTimeoutsAndBilling:
                                tokenizer_loader=lambda c: CharTokenizer(), rows_loader=lambda c, u, t: ROWS)
         return log, jobs
 
-    @pytest.mark.parametrize("hang", ["forward_backward", "optim_step", "save_state"])
-    def test_hung_training_call_fails_the_job(self, monkeypatch, hang):
-        log, jobs = self._run(monkeypatch, hang=hang)
+    @pytest.mark.parametrize("hang", ["forward_backward", "optim_step"])
+    def test_hung_step_saves_state_and_stops(self, monkeypatch, hang):
+        # Like a user stop: the rescue save_state works, so the job ends stopped with a path.
+        log, jobs = self._run(monkeypatch, hang=[hang])
+        assert jobs.last("status") == "stopped", jobs.updates
+        error = jobs.last("error")
+        assert f"didn't answer '{hang}" in error and "0.2s" in error and "saved for resume" in error
+        assert jobs.last("metrics")["tinker"]["state_path"].startswith("tinker://")
+        assert ("save_state", "tinker-test") in log
+        assert not [e for e in log if e[0] == "save_weights_for_sampler"]
+
+    def test_hung_step_and_hung_rescue_save_fails(self, monkeypatch):
+        log, jobs = self._run(monkeypatch, hang=["forward_backward", "save_state"])
         assert jobs.last("status") == "failed", jobs.updates
         error = jobs.last("error")
-        assert f"didn't answer '{hang}" in error and "0.2s" in error and "402" in error
+        assert "didn't answer 'forward_backward" in error and "402" in error
+        assert "were not saved" in error
+
+    def test_hung_final_save_fails_the_job(self, monkeypatch):
+        log, jobs = self._run(monkeypatch, hang=["save_state"])
+        assert jobs.last("status") == "failed", jobs.updates
+        assert "didn't answer 'save_state'" in jobs.last("error")
 
     def test_402_is_reported_as_billing_blocked(self, monkeypatch):
         class BillingError(Exception):
@@ -502,6 +570,46 @@ class TestReasoningEffort:
         plan = jobs.last("metrics")["tinker_plan"]
         assert plan["rendering"]["reasoning_effort"] == 0.0
         assert not any("template's default effort" in w for w in plan["warnings"])
+
+
+class ThinkingTemplateTokenizer(TemplateTokenizer):
+    """Template that, like Qwen3's, injects an empty think block when thinking is off."""
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False,
+                            enable_thinking=None, **kwargs):
+        out = super().apply_chat_template(messages, tokenize=tokenize,
+                                          add_generation_prompt=add_generation_prompt, **kwargs)
+        self.calls[-1] = {"enable_thinking": enable_thinking, **kwargs}
+        return out + ("" if enable_thinking else "<think></think>")
+
+
+class TestRenderOptionsEverywhere:
+    """Local runners, worker, preview and Tinker pass the same rendering options."""
+
+    ROWS = [ROW, {**ROW, "reasoning": "2 plus 2"}, {**ROW, "chosen": "<think>x</think>4"}]
+
+    def test_defaults_are_byte_identical_to_the_old_runner_call(self):
+        opts = tk_formatter_options(merlina.DatasetFormat(format_type="tokenizer"))
+        assert opts == {"enable_thinking": True, "auto_detect_thinking": True, "reasoning_effort": None}
+        old_tok, new_tok = ThinkingTemplateTokenizer(), ThinkingTemplateTokenizer()
+        old = get_formatter("tokenizer", tokenizer=old_tok)              # what the runners used to do
+        new = get_formatter("tokenizer", tokenizer=new_tok, **opts)
+        for row in self.ROWS:
+            assert new.format(row) == old.format(row)
+        assert new_tok.calls == old_tok.calls                             # same template kwargs too
+
+    def test_non_defaults_reach_the_template(self):
+        fmt = merlina.DatasetFormat(format_type="tokenizer", enable_thinking=False,
+                                    auto_detect_thinking=False, reasoning_effort="low")
+        tok = ThinkingTemplateTokenizer()
+        get_formatter("tokenizer", tokenizer=tok, **tk_formatter_options(fmt)).format(self.ROWS[1])
+        assert tok.calls and all(c == {"enable_thinking": False, "reasoning_effort": "low"} for c in tok.calls)
+
+    @pytest.mark.parametrize("path", ["src/training_runner.py", "src/train_worker.py",
+                                      "src/remote/providers/tinker.py"])
+    def test_training_paths_use_the_shared_options(self, path):
+        source = (Path(__file__).parent.parent / path).read_text()
+        assert "**formatter_options(" in source
 
 
 # ---------------------------------------------------------------- 5. truncation
@@ -677,6 +785,84 @@ class TestRealInklingTokenizer:
         if proc.returncode == 77:
             pytest.skip("Inkling-2-Mini tokenizer unavailable: " + proc.stdout.strip()[-200:])
         assert proc.returncode == 0 and "ok" in proc.stdout, proc.stdout + proc.stderr
+
+
+COOKBOOK_CHECK = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+try:
+    from tinker_cookbook import renderers
+    from tinker_cookbook.renderers import TrainOnWhat
+    from tinker_cookbook.tokenizer_utils import get_tokenizer as cookbook_tokenizer
+    from transformers import AutoTokenizer
+    try:
+        hf = AutoTokenizer.from_pretrained("thinkingmachines/Inkling-2-Mini", local_files_only=True)
+    except Exception:
+        hf = AutoTokenizer.from_pretrained("thinkingmachines/Inkling-2-Mini")
+    tml = cookbook_tokenizer("thinkingmachines/Inkling-2-Mini")
+    renderer = renderers.get_renderer("tml_v0", tml)
+except Exception as e:
+    print("unavailable:", type(e).__name__, e)
+    sys.exit(77)
+
+from dataset_handlers.formatters import get_formatter
+from src.remote.providers import tinker as tk
+
+rows = []
+for i in range(12):
+    rows.append({
+        "system": ["", "You are a helpful wizard.", "Reponds en francais. 日本語も可。"][i % 3],
+        "prompt": [f"What is {i} + {i}?", "Héllo wörld ✨ 漢字 🙂", "Code:\n\tdef f(x):\n\t\treturn x",
+                   "  leading and trailing  "][i % 4],
+        "chosen": [f"{i} + {i} = {2 * i}.", "Bonjour 🌍!", "Sure.\n\n```python\nprint(1)\n```",
+                   "Trailing newline\n"][i % 4],
+        "rejected": "I don't know." if i % 2 else "Nope 🙃",
+    })
+
+def cookbook(row, side, effort):
+    msgs = ([{"role": "system", "content": row["system"]}] if row["system"] else []) + [
+        {"role": "user", "content": row["prompt"]}, {"role": "assistant", "content": row[side]}]
+    kw = {} if effort is None else {"effort": effort}
+    model_input, weights = renderer.build_supervised_example(msgs, TrainOnWhat.LAST_ASSISTANT_MESSAGE, **kw)
+    return model_input.to_ints(), [float(w) for w in weights.tolist()][1:]
+
+compared = 0
+for effort in (0.0, None):
+    fmt = get_formatter("tokenizer", tokenizer=hf, strict=True, reasoning_effort=effort)
+    formatted = [fmt.format(r) for r in rows]
+    for mode in ("sft", "dpo"):
+        examples, stats = tk.tokenize_rows(formatted, hf, mode, 8192)
+        assert len(examples) == len(rows) and not stats.truncated_rows
+        for row, ex in zip(rows, examples):
+            seqs = ex if mode == "dpo" else (ex,)
+            for side, seq in zip(("chosen", "rejected"), seqs):
+                ids, weights = cookbook(row, side, effort)
+                assert seq.tokens == ids, (effort, mode, side, hf.decode(seq.tokens), tml.decode(ids))
+                assert seq.weights == weights, (effort, mode, side)
+                compared += 1
+    # The tml-style Tinker tokenizer (special tokens encoded as text) passes the parity check.
+    result = tk.check_tokenizer_parity(hf, tml, tk._parity_samples(formatted, limit=len(formatted)))
+    assert result.special_check.startswith("matched"), result
+
+print(f"ok: {compared} sequences identical to the tml_v0 renderer; parity: {result.summary()}")
+"""
+
+
+class TestCookbookRendererParity:
+    """The Tinker tokenize path vs tinker_cookbook's tml_v0 renderer for Inkling (ids + weights)."""
+
+    def test_matches_tml_v0_renderer(self):
+        root = str(Path(__file__).parent.parent)
+        try:
+            proc = subprocess.run([sys.executable, "-c", COOKBOOK_CHECK, root], capture_output=True,
+                                  text=True, timeout=300, cwd=root)
+        except subprocess.TimeoutExpired:
+            pytest.skip("Inkling-2-Mini tokenizer download timed out")
+        if proc.returncode == 77:
+            pytest.skip("tinker_cookbook or the Inkling-2-Mini tokenizer unavailable: "
+                        + proc.stdout.strip()[-200:])
+        assert proc.returncode == 0 and "ok:" in proc.stdout, proc.stdout + proc.stderr
+        print(proc.stdout.strip().splitlines()[-1])
 
 
 if __name__ == "__main__":

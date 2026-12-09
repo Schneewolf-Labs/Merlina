@@ -39,16 +39,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Dry and live runs now both render and tokenize with the base model's HuggingFace tokenizer
   (Tinker suffixes like `:peft:65536:free` stripped), so the plan describes exactly what is
   trained. On the Tinker path a missing or failing chat template is an error for
-  `format_type: "tokenizer"` (the formatter has a new `strict` mode), and the HF tokenizer is
-  cross-checked against Tinker's before step 1.
+  `format_type: "tokenizer"` (the formatter has a new `strict` mode). Before step 1 the HF
+  tokenizer is cross-checked against Tinker's in two parts: plain text (a fixed probe plus the
+  text between special tokens in rendered rows) must encode to the same ids, and each special
+  token the template renders must map to the same id via Tinker's special-token lookup
+  (`encode_special`, by full string or bare name, or `convert_tokens_to_ids`). Tinker's tml
+  tokenizers encode special-token strings as plain text, so whole rendered strings aren't
+  compared. If Tinker's tokenizer has no special-token lookup, that part is skipped with a plan
+  note; if the tokenizer can't be loaded at all, the whole check is skipped with a note.
+  Local runners and the subprocess worker now also pass `enable_thinking` /
+  `auto_detect_thinking` to the formatter, so every path renders alike (defaults unchanged).
 - **Tinker: suffixed and free-tier model ids.** Tokenizer loading, preflight and the
   hosted-model check handle ids like `org/Model:peft:65536:free` (exact match first, then by
   HF repo with a note). `:free` models are planned at $0, need no cost cap, and allow LoRA
   rank <= 64.
 - **Tinker: hung calls and billing blocks.** Every training call (`forward_backward`,
   `optim_step`, reference scoring, saves) is bounded by `TINKER_STEP_TIMEOUT_SECONDS`
-  (default 1800) so a billing-blocked or rate-limited account fails the job instead of
-  hanging; HTTP 402 is reported as "billing blocked".
+  (default 1800) so a billing-blocked or rate-limited account doesn't hang the job. After a
+  timed-out training step, one `save_state` is tried (120 s); if it works the job ends
+  `stopped` with the state path, like a user stop, otherwise `failed`. Each timed-out call
+  leaves one blocked daemon thread until the SDK gives up or the server restarts. HTTP 402 is
+  reported as "billing blocked".
 - **Tinker: prompt truncation follows the local settings.** `max_prompt_length`,
   `prompt_truncation` (`keep_end` default / `keep_start` / `drop`) and
   `prompt_truncation_tolerance` now apply on Tinker exactly as in local training (same
