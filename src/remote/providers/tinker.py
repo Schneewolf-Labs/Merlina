@@ -1230,6 +1230,10 @@ class TinkerIdsTokenizer:
     tokenizer's added-token strings: each one becomes Tinker's special-token id
     (``encode_special``, by full string or bare name), everything between them is encoded
     with ``encode_ordinary``. Added-token strings Tinker doesn't know stay plain text.
+
+    Not picklable (Tinker's tokenizer isn't), so keep it out of anything ``datasets`` pickles
+    or hashes (``Dataset.map`` with ``num_proc``): render text with the HF tokenizer there and
+    encode with this one afterwards.
     """
 
     def __init__(self, hf: Any, tml: Any, source: str):
@@ -1571,7 +1575,11 @@ def prepare_dataset(config: Any, uploaded_datasets: Optional[dict], *,
         notes.append(
             f"The chat template of '{repo}' takes a reasoning_effort and none is set "
             "(dataset.format.reasoning_effort), so rows are rendered at the template's default effort.")
-    rows = rows_loader(config, uploaded_datasets, tokenizer)
+    # Rows are rendered (text only) with the HF tokenizer: the loader formats inside
+    # datasets.map(num_proc>1), which pickles the formatter and its tokenizer, and Tinker's
+    # tokenizer can't be pickled. The text is the same either way (TinkerIdsTokenizer renders
+    # with the HF template); ids come from ``tokenizer`` below, outside any map.
+    rows = rows_loader(config, uploaded_datasets, hf_tokenizer)
     notes.extend(getattr(rows, "notes", None) or [])
     from .tinker_conversations import is_conversation_row
     if rows and is_conversation_row(rows[0]):
@@ -1620,11 +1628,12 @@ def preview_rendering(config: Any, num_rows: int, uploaded_datasets: Optional[di
     cfg.dataset.max_samples = min(n, cfg.dataset.max_samples or n)
     repo = hf_model_id(cfg.base_model)
     try:
-        tokenizer = with_tinker_ids(tokenizer_loader(cfg), repo)
+        hf_tokenizer = tokenizer_loader(cfg)
+        tokenizer = with_tinker_ids(hf_tokenizer, repo)
     except Exception as e:
         raise ProviderError(f"Couldn't load the HuggingFace tokenizer for '{repo}' ({e}).") from e
-    try:
-        rows = list(rows_loader(cfg, uploaded_datasets, tokenizer))[:n]
+    try:   # rendered with the HF tokenizer, encoded with Tinker's ids (see prepare_dataset)
+        rows = list(rows_loader(cfg, uploaded_datasets, hf_tokenizer))[:n]
     except Exception as e:
         raise ProviderError(f"Couldn't load or render the dataset: {e}") from e
     mode = cfg.training_mode.lower()

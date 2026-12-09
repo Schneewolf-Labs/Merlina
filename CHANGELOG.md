@@ -54,6 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Tinker: flat datasets with Tinker's own tokenizer.** For `thinkingmachines/*` models,
+  plan previews and dry/live runs on flat (`prompt`/`chosen`/`rejected`) datasets failed with
+  "cannot pickle '...H200kBaseChatTokenizer' object": rows were formatted inside a
+  multi-process `datasets.map`, which pickled Tinker's tokenizer. Rows are now rendered with
+  the HF tokenizer and encoded with Tinker's ids afterwards (same text, same ids).
 - **Tinker: live runs train in the model's real chat template.** Live runs tokenized with
   Tinker's `get_tokenizer()`, which for some models (Inkling) has no chat template, and the
   formatter then fell back silently to plain concatenation (no role or end-of-turn tokens).
