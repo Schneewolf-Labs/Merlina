@@ -234,7 +234,13 @@ class TestPlan:
         assert plan.tokens_exact and plan.num_examples == 3 and plan.total_steps == 3
         assert plan.optimizer["dpo_beta"] == 0.2
         assert plan.reference_prefill_tokens == stats.reference_tokens > 0
-        assert plan.est_cost_usd_upper > plan.est_cost_usd       # custom-loss extra forward pass
+        # The headline includes the custom-loss extra forward pass, like the cap check and the guard.
+        price = tk.lookup_price(cfg.base_model)
+        expected = tk.step_cost_usd(price, stats.train_tokens_per_epoch, stats.reference_tokens, True)
+        assert plan.est_cost_usd == plan.est_cost_usd_upper == pytest.approx(expected, abs=1e-6)
+        plain = (stats.train_tokens_per_epoch * price["train"]
+                 + stats.reference_tokens * price["prefill"]) / 1e6
+        assert plan.est_cost_usd > plain
         assert any("forward_backward_custom" in c for c in plan.api_calls)
         assert any("compute_logprobs x 6" in c for c in plan.api_calls)
 
@@ -599,38 +605,28 @@ class TestCostCap:
                                rows_loader=lambda c, u, t: ROWS)
         assert jobs.last("status") == "failed" and "No Tinker list price" in jobs.last("error")
 
-    def test_no_estimate_possible_refused(self, no_sdk):
+    @pytest.mark.parametrize("max_samples", [None, 3])
+    def test_live_without_hf_tokenizer_refused_before_client(self, no_sdk, max_samples):
+        # Live runs train on the HF tokenizer's ids, so there is no config-estimate
+        # fallback any more: no tokenizer, no run, nothing sent.
         def boom(_):
             raise OSError("gated tokenizer")
         jobs = FakeJobs()
-        tk.run_training_tinker("j", make_config(), jobs, settings=live_settings(live=True, cap=100.0),
-                               tokenizer_loader=boom)
-        assert jobs.last("status") == "failed" and "can't be estimated" in jobs.last("error")
-        assert any("gated tokenizer" in w for w in jobs.last("metrics")["tinker_plan"]["warnings"])
-
-    def test_tokenizer_failure_falls_back_to_config_estimate(self, monkeypatch):
-        def boom(_):
-            raise OSError("gated tokenizer")
-        log = []
-        monkeypatch.setitem(sys.modules, "tinker", make_fake_sdk(log))
-        jobs = FakeJobs()
-        cfg = make_config(dataset={**make_config().dataset.model_dump(), "max_samples": 3})
+        cfg = make_config(dataset={**make_config().dataset.model_dump(), "max_samples": max_samples})
         tk.run_training_tinker("j", cfg, jobs, settings=live_settings(live=True, cap=1e6),
                                tokenizer_loader=boom, rows_loader=lambda c, u, t: ROWS)
-        assert jobs.last("status") == "completed", jobs.updates
-        # The first recorded plan (before the client existed) says which estimate it used.
-        first = next(u["metrics"]["tinker_plan"] for u in jobs.updates if "metrics" in u)
-        assert not first["tokens_exact"]
-        assert any("config-based estimate" in w for w in first["warnings"])
+        assert jobs.last("status") == "failed", jobs.updates
+        error = jobs.last("error")
+        assert "Couldn't load the HuggingFace tokenizer for 'Qwen/Qwen3.5-9B'" in error
+        assert "gated tokenizer" in error and "Nothing was sent to Tinker" in error
 
-    def test_recheck_after_exact_tokenization(self, monkeypatch):
-        # The HF tokenizer undercounts (3 tokens), Tinker's counts 10: the pre-check
-        # passes, the re-check refuses before any training or reference call.
-        cap = sft_cost(5)
-        log, jobs = run_live(monkeypatch, make_config(num_epochs=1), cap=cap,
+    def test_tokenizer_mismatch_fails_before_training(self, monkeypatch):
+        # The local tokenizer disagrees with Tinker's (CharTokenizer in the fake
+        # client): fail after the client exists, before any step or reference call.
+        log, jobs = run_live(monkeypatch, make_config(num_epochs=1), cap=1e6,
                              hf_tokenizer=OneTokenTokenizer())
         assert jobs.last("status") == "failed", jobs.updates
-        assert "After tokenizing with Tinker's tokenizer" in jobs.last("error")
+        assert "disagree" in jobs.last("error") and "nothing was trained" in jobs.last("error")
         assert any(e[0] == "create_lora_training_client" for e in log)
         assert not [e for e in log if e[0] in ("forward_backward", "optim_step", "reference")]
 

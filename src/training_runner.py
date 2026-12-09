@@ -61,6 +61,7 @@ from dataset_handlers import (
     HuggingFaceLoader,
     LocalFileLoader,
     UploadedDatasetLoader,
+    formatter_options,
     get_formatter,
     get_chat_template_for_format,
     create_loader_from_config
@@ -1517,7 +1518,8 @@ def run_training_sync(
         formatter = get_formatter(
             format_type=config.dataset.format.format_type,
             custom_templates=config.dataset.format.custom_templates,
-            tokenizer=tokenizer if config.dataset.format.format_type == 'tokenizer' else None
+            tokenizer=tokenizer if config.dataset.format.format_type == 'tokenizer' else None,
+            **formatter_options(config.dataset.format),
         )
 
         # eval_steps=0 turns evaluation off. The transforms further down assume an eval dataset

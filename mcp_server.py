@@ -450,6 +450,7 @@ async def start_training(
     dataset_source_type: str = "huggingface",
     dataset_split: str = "train",
     dataset_format: str = "chatml",
+    reasoning_effort: Optional[Any] = None,
     learning_rate: float = 5e-6,
     num_epochs: int = 2,
     use_lora: bool = True,
@@ -494,6 +495,9 @@ async def start_training(
         dataset_split: Dataset split (default 'train').
         dataset_format: chatml, llama3, mistral, qwen3, tokenizer, custom, or
             raw (no formatting — columns passed through verbatim).
+        reasoning_effort: With dataset_format='tokenizer', passed to the model's
+            chat template as `reasoning_effort` (e.g. Inkling: 0.0-0.99 or
+            'none'/'low'/'medium'/'high'). Unset keeps the template default.
         learning_rate: Learning rate (default 5e-6).
         num_epochs: Number of epochs (default 2).
         use_lora: Train with LoRA adapters (default True).
@@ -526,7 +530,8 @@ async def start_training(
         "hf_namespace": hf_namespace,
         "dataset": {
             "source": source,
-            "format": {"format_type": dataset_format},
+            "format": {"format_type": dataset_format,
+                       **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {})},
             "training_mode": training_mode,
         },
     }

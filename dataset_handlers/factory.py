@@ -358,7 +358,8 @@ def create_pipeline_from_config(
         format_type=format_type,
         custom_templates=custom_templates,
         tokenizer=tokenizer if format_type == 'tokenizer' else None,
-        enable_thinking=enable_thinking
+        enable_thinking=enable_thinking,
+        reasoning_effort=getattr(format_config, 'reasoning_effort', None),
     )
 
     # Get pipeline settings

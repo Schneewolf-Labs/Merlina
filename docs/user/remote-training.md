@@ -146,6 +146,53 @@ TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless th
   while `TINKER_LIVE_ENABLED` is off tokenizes the dataset with the model's
   HuggingFace tokenizer, stores an exact plan in the job's
   `metrics.tinker_plan`, and stops.
+- **Rendering (dry and live runs alike):** rows are rendered and tokenized on
+  this machine with the base model's HuggingFace tokenizer: the Tinker model
+  id with any variant suffix removed (`org/Model:peft:65536:free` loads
+  `org/Model`). A live run trains on exactly the tokens the dry run counted.
+  Use `dataset.format.format_type: "tokenizer"` to train in the model's own
+  chat template (the plan and preflight warn on `chatml`/`llama3`/... because
+  those are Merlina's built-in templates, not the model's). With
+  `"tokenizer"`, a tokenizer with no chat template, or a template that fails
+  on a row, **fails the job**; there is no fallback to plain text. Choose
+  `format_type: "raw"` for pre-rendered text. After the Tinker training
+  client is created, its tokenizer is cross-checked against the HF one
+  before step 1, in two parts. **Plain text:** a fixed probe string and the
+  text between special tokens in the first rendered rows must encode to the
+  same ids. **Special tokens:** every special token the template renders
+  must map to the same id, via Tinker's lookup (`encode_special`, tried with
+  the full `<|...|>` string and then the bare name, or
+  `convert_tokens_to_ids`). Whole rendered strings are not compared, because
+  Tinker's tokenizers for `thinkingmachines/*` models encode special-token
+  *strings* as plain text. Any difference fails the run. If Tinker's
+  tokenizer has no special-token lookup, the special-token part is skipped
+  with a plan warning; if it can't be loaded at all, the whole check is
+  skipped with a warning. The plan's `rendering` block shows the tokenizer,
+  format, effort and the parity result.
+- **Reasoning effort:** `dataset.format.reasoning_effort` is passed to the
+  chat template as `reasoning_effort` (format `"tokenizer"` only). Inkling's
+  template renders it as a `Thinking effort level: <n>` system header and
+  defaults to 0.9 when unset; set e.g. `0.0` or `"low"` to train at the effort
+  you will serve with. The plan warns when the template takes an effort and
+  none is set. Templates that don't use it ignore it (`enable_thinking` is
+  still passed as before).
+- **Long rows:** prompts are fitted exactly as in local training:
+  `max_prompt_length` (unset = auto: `max_length` minus the row's response,
+  which may claim at most half) and `prompt_truncation` (`keep_end`, the
+  default, keeps the end of the prompt; `keep_start` keeps the system prompt
+  and tool schemas at the start; `drop` skips rows that don't fit). The
+  plan's `prompt_budget` holds the same truncation report the local runners
+  store, and a live run is refused (nothing sent) when more than
+  `prompt_truncation_tolerance` of the rows would lose prompt tokens.
+- **Free tier:** model ids ending in `:free` (e.g.
+  `thinkingmachines/Inkling-2-Mini:peft:65536:free`) are planned at $0 and
+  need no cost cap (the running guard still runs, against $0). They allow
+  LoRA rank (`lora_r`) up to 64; higher is rejected up front.
+- **Model ids with suffixes:** the hosted-model check matches the id exactly
+  first; failing that, it accepts an id whose HuggingFace repo (the part
+  before the first `:`) is listed by Tinker under another variant, and notes
+  the listed variants in the plan. Tinker validates the exact id when the
+  training client is created.
 - **Live run:** set `TINKER_LIVE_ENABLED=true`. Weights stay in Tinker; the
   job records `tinker://` paths for the saved state (resumable) and the
   sampler weights in `metrics.tinker`. Get them out with
@@ -166,10 +213,18 @@ TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless th
   tinker-cookbook`. Downloading a training checkpoint starts a Tinker
   session, so it fails (after a timeout) while the account is blocked for
   billing; listing and deleting still work then.
-- **Billing-blocked accounts:** Tinker answers training calls with HTTP 402
-  and its SDK retries them forever. A live run waits
+- **Billing-blocked or rate-limited accounts:** Tinker answers training calls
+  with HTTP 402 (or 429) and its SDK may retry them forever. A live run waits
   `TINKER_SETUP_TIMEOUT_SECONDS` (300) for model listing and client
-  creation, then fails with a pointer to the billing page.
+  creation, and `TINKER_STEP_TIMEOUT_SECONDS` (1800) for each training call
+  (`forward_backward`, `optim_step`, reference scoring, saves), then stops
+  waiting with a pointer to the billing page. When a training step times
+  out, Merlina tries one `save_state` (120 s timeout): if Tinker answers,
+  the job ends `stopped` with the state path in `metrics.tinker`, like a
+  user stop; if not, it ends `failed`. A timed-out call can't be cancelled:
+  it leaves one blocked daemon thread in the server until the SDK gives up
+  or the server restarts. A 402 that does surface as an error is reported
+  as "billing blocked".
 - **Cost cap (required for live runs):** set `remote.max_cost_usd` on the
   job, or `TINKER_MAX_COST_USD` in `.env` as the default (the job value
   wins, in either direction). Live runs **fail closed**: with no cap at
@@ -177,9 +232,8 @@ TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless th
   call, Merlina tokenizes the dataset with the HuggingFace tokenizer and
   refuses the run if the plan's upper-bound estimate (`est_cost_usd_upper`)
   exceeds the cap. It also refuses if no estimate is possible: an unpriced
-  model, or a tokenizer that won't load with `dataset.max_samples` unset.
-  The estimate is checked again with Tinker's own token counts before the
-  first step. During training a running estimate (same prices and formula)
+  model, or (dry runs only; live runs need it) a tokenizer that won't load
+  with `dataset.max_samples` unset. During training a running estimate (same prices and formula)
   stops the run before any step that would pass the cap; state is saved
   and the job ends `stopped` with the reason. The plan (`POST /remote/plan`,
   `metrics.tinker_plan`) shows `cost_cap_usd`, `cost_cap_source` and
@@ -192,7 +246,8 @@ TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless th
 - DPO follows the tinker-cookbook recipe: the reference policy is a frozen
   snapshot of the initial weights, scored once per sequence; the loss runs
   through `forward_backward_custom` (allow up to ~1.5x the SFT train cost;
-  the plan's `est_cost_usd_upper` includes this).
+  the plan's `est_cost_usd` and `est_cost_usd_upper` both include this, the
+  same formula the cap check and the running guard use).
 - `target_modules` map coarsely onto Tinker's switches (attention / MLP /
   unembed); `lora_alpha`, `modules_to_save` other than `lm_head`, evals and
   `push_to_hub` are not applied (the plan lists every ignored setting).
