@@ -205,6 +205,11 @@ class Settings(BaseSettings):
     # client. A billing-blocked account never answers (the SDK retries 402s
     # forever), so the job fails after this instead of hanging.
     tinker_setup_timeout_seconds: float = 300
+    # Seconds a live run waits for any single training call (forward_backward,
+    # optim_step, reference scoring, save) to finish. A billing-blocked or
+    # rate-limited account can leave these futures pending forever; past this
+    # the job fails instead of hanging.
+    tinker_step_timeout_seconds: float = 1800
 
     # ==========================================
     # System Configuration

@@ -260,7 +260,8 @@ class PreflightValidator:
         fine; the base model must be one Tinker hosts (a HuggingFace id).
         """
         from src.remote.providers.tinker import (build_tinker_plan, check_tinker_compatible,
-                                                 format_usd, live_enabled, resolve_cost_cap)
+                                                 format_usd, hf_model_id, is_free_tier,
+                                                 live_enabled, resolve_cost_cap)
 
         problems = check_tinker_compatible(config)
         self.errors.extend(problems)
@@ -269,6 +270,14 @@ class PreflightValidator:
                 f"Base model '{config.base_model}' is not a HuggingFace id. Tinker trains "
                 "only the base models it hosts."
             )
+        details["hf_tokenizer"] = hf_model_id(config.base_model)
+        details["free_tier"] = is_free_tier(config.base_model)
+        fmt = (config.dataset.format.format_type or "").lower()
+        if fmt in ("chatml", "llama3", "mistral", "qwen3", "custom"):
+            self.warnings.append(
+                f"format_type '{fmt}' renders rows with Merlina's built-in template, not the "
+                f"chat template of '{hf_model_id(config.base_model)}'. Use format_type='tokenizer' "
+                "to train in the format the model is served with.")
         live = details["live_enabled"] = live_enabled(settings)
         cap, cap_source = resolve_cost_cap(config, settings)
         details["cost_cap_usd"], details["cost_cap_source"] = cap, cap_source
@@ -293,7 +302,11 @@ class PreflightValidator:
             )
         elif plan is not None:
             cap_text = f"{format_usd(cap)} cost cap ({cap_source} setting)"
-            if plan.pricing is None:
+            if plan.free_tier:
+                self.warnings.append(
+                    f"Free-tier Tinker model '{config.base_model}': priced at $0 (LoRA rank <= 64). "
+                    "Tinker's own free-tier limits still apply.")
+            elif plan.pricing is None:
                 self.errors.append(
                     f"No Tinker list price is known for '{config.base_model}', so the {cap_text} "
                     "can't be enforced and a live run is refused."
@@ -616,6 +629,13 @@ class PreflightValidator:
     def _check_model_access(self, config: Any) -> Dict[str, Any]:
         """Check if model is accessible (local path or HuggingFace)"""
         model_path = config.base_model
+        remote = getattr(config, "remote", None)
+        if (remote is not None and getattr(remote, "enabled", False)
+                and getattr(remote, "provider", None) == "tinker" and isinstance(model_path, str)):
+            # Tinker ids carry a variant suffix (org/Model:peft:65536:free); the
+            # tokenizer and config the run loads live in the bare HF repo.
+            from src.remote.providers.tinker import hf_model_id
+            model_path = hf_model_id(model_path)
         if isinstance(model_path, str) and model_path.startswith("store:"):
             return self._check_store_model(model_path)
         is_local = is_local_model_path(model_path)
