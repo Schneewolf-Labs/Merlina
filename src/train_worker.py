@@ -55,6 +55,7 @@ from dataset_handlers import (
     HuggingFaceLoader,
     LocalFileLoader,
     UploadedDatasetLoader,
+    formatter_options,
     get_formatter,
 )
 from dataset_handlers.formatters import get_chat_template_for_format
@@ -586,7 +587,7 @@ def run_worker(args):
             format_type=config.dataset.format.format_type,
             custom_templates=config.dataset.format.custom_templates,
             tokenizer=tokenizer if config.dataset.format.format_type == "tokenizer" else None,
-            reasoning_effort=getattr(config.dataset.format, "reasoning_effort", None),
+            **formatter_options(config.dataset.format),
         )
 
         # eval_steps=0 turns evaluation off completely. Hold nothing back in that case —

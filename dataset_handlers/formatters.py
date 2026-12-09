@@ -599,6 +599,20 @@ def get_chat_template_for_format(format_type: str) -> Optional[str]:
     return CHAT_TEMPLATES.get(format_type.lower())
 
 
+def formatter_options(format_config: Any) -> Dict[str, Any]:
+    """The rendering options of a DatasetFormat, as get_formatter() keyword arguments.
+
+    Every training path (local runner, subprocess worker, Tinker) passes these,
+    so rows render the same everywhere. A missing attribute falls back to
+    get_formatter()'s own default.
+    """
+    return {
+        "enable_thinking": getattr(format_config, "enable_thinking", None),
+        "auto_detect_thinking": getattr(format_config, "auto_detect_thinking", True),
+        "reasoning_effort": getattr(format_config, "reasoning_effort", None),
+    }
+
+
 def get_formatter(
     format_type: str,
     custom_templates: Optional[dict] = None,
