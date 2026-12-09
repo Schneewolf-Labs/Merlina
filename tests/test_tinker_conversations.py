@@ -270,44 +270,133 @@ class TestPerTurnMask:
             sft([MULTI], train_on="everything")
 
 
-# ---------------------------------------------------------------- 2. tinker-cookbook layout
+# ---------------------------------------------------------------- 2. plain template, Tinker's ids
 
-class TestCookbookLayout:
-    def test_layout_is_chosen_for_inkling_only(self):
-        assert tc.cookbook_layout("thinkingmachines/Inkling-2-Mini") == "tml_v0"
-        assert tc.cookbook_layout("Qwen/Qwen3.5-9B") is None
+class TestPlainTemplate:
+    """Inkling renders with its HF template as is: no per-model reordering or renaming."""
 
-    def _render(self, row, layout):
+    def _text(self, row):
         tok = InklingLikeTokenizer()
-        (seq,), report, _ = sft([row], tok, layout=layout)
+        (seq,), report, _ = sft([row], tok)
         return tok.decode(seq.tokens), report
 
-    def test_tool_declaration_moves_after_the_first_system_message(self):
-        row = {"messages": [S("Sys"), U("Hi"), A("Yo")], "tools": TOOLS}
-        plain, _ = self._render(row, None)
-        moved, _ = self._render(row, "tml_v0")
-        decl = f"[T{json.dumps(TOOLS, sort_keys=True)}]"
-        assert plain == decl + "[S]Sys[/][E][U]Hi[/][A]Yo[/][END]"
-        assert moved == "[S]Sys[/]" + decl + "[E][U]Hi[/][A]Yo[/][END]"
+    def test_tool_declaration_stays_first(self):
+        text, _ = self._text({"messages": [S("Sys"), U("Hi"), A("Yo")], "tools": TOOLS})
+        assert text == f"[T{json.dumps(TOOLS, sort_keys=True)}]" + "[S]Sys[/][E][U]Hi[/][A]Yo[/][END]"
 
-    def test_without_a_system_message_nothing_moves(self):
-        row = {"messages": [U("Hi"), A("Yo")], "tools": TOOLS}
-        assert self._render(row, None)[0] == self._render(row, "tml_v0")[0]
-
-    def test_tool_result_without_name_renders_a_bare_header(self):
+    def test_tool_names_resolve_from_the_call_id(self):
         row = {"messages": [U("Hi"), A(None, tool_calls=[call("c1", "get_weather", {})]),
                             {"role": "tool", "tool_call_id": "c1", "content": "ok"}, A("Done")]}
-        plain, _ = self._render(row, None)
-        cookbook, report = self._render(row, "tml_v0")
-        assert "[tool:get_weather]ok" in plain and "[tool:]ok" in cookbook
-        assert report["tool_results_without_name"] == 1
+        text, report = self._text(row)
+        assert "[tool:get_weather]ok" in text and "tool_results_without_name" not in report
 
-    def test_prefixes_of_the_moved_layout_are_checked_too(self):
-        tok = InklingLikeTokenizer()
-        row = {"messages": [S("Sys"), U("Hi"), A("One"), U("Again"), A("Two")], "tools": TOOLS}
-        (seq,), report, _ = sft([row], tok, layout="tml_v0")
-        assert trained_text(tok, seq) == ["[A]One[/][END]", "[A]Two[/][END]"]
-        assert report["assistant_turns_trained"] == 2
+    def test_renderer_has_no_layout_switch(self):
+        assert not hasattr(tc, "cookbook_layout")
+        assert "layout" not in tc.ConversationRenderer.__dataclass_fields__
+
+
+class FakeTml:
+    """Tinker-style tokenizer: specials only via encode_special (bare names), and a
+    pre-tokenizer that splits "++" differently from the HF-style fakes ("++" is one token)."""
+    SPECIALS = {"message_user": 5000, "end_message": 5001}
+
+    def encode_ordinary(self, text):
+        ids, i = [], 0
+        while i < len(text):
+            if text.startswith("++", i):
+                ids.append(7000)
+                i += 2
+            else:
+                ids.append(ord(text[i]))
+                i += 1
+        return ids
+
+    def encode_special(self, name):
+        return self.SPECIALS[name]
+
+    def decode(self, ids):
+        return "".join("++" if t == 7000 else chr(t) for t in ids)
+
+
+class HFStyle:
+    chat_template = "{# x #}"
+    name_or_path = "thinkingmachines/Fake"
+    bos_token = None
+    all_special_tokens = ["<|message_user|>", "<|end_message|>", "<|not_in_tinker|>"]
+
+    def encode(self, text, add_special_tokens=False):
+        ids, i = [], 0
+        while i < len(text):
+            for k, tok in enumerate(self.all_special_tokens):
+                if text.startswith(tok, i):
+                    ids.append((5000, 5001, 1002)[k])   # same special ids as FakeTml
+                    i += len(tok)
+                    break
+            else:
+                ids.append(ord(text[i]))
+                i += 1
+        return ids
+
+    def apply_chat_template(self, messages, **kw):
+        return "".join(f"<|message_user|>{m['content']}<|end_message|>" for m in messages)
+
+
+class TestTinkerIds:
+    def _tok(self):
+        return tk.TinkerIdsTokenizer(HFStyle(), FakeTml(), "fake tml")
+
+    def test_specials_and_plain_text_use_tinkers_ids(self):
+        tok = self._tok()
+        assert tok.encode("<|message_user|>a ++++ b<|end_message|>") == \
+            [5000, ord("a"), ord(" "), 7000, 7000, ord(" "), ord("b"), 5001]
+        assert tok.decode(tok.encode("<|message_user|>x++<|end_message|>")) == "<|message_user|>x++<|end_message|>"
+        assert tok.convert_tokens_to_ids("<|end_message|>") == 5001
+        assert tok("<|end_message|>") == {"input_ids": [5001]}
+
+    def test_specials_tinker_doesnt_know_stay_text(self):
+        assert self._tok().encode("<|not_in_tinker|>") == [ord(c) for c in "<|not_in_tinker|>"]
+
+    def test_everything_else_is_the_hf_tokenizer(self):
+        tok = self._tok()
+        assert tok.chat_template == "{# x #}" and tok.name_or_path == "thinkingmachines/Fake"
+        assert tok.apply_chat_template([U("q")]) == "<|message_user|>q<|end_message|>"
+
+    def test_only_thinkingmachines_models_are_wrapped(self, monkeypatch):
+        monkeypatch.setattr(tk, "_tml_family_tokenizer", lambda repo: (FakeTml(), "fake tml"))
+        hf = HFStyle()
+        assert tk.with_tinker_ids(hf, "Qwen/Qwen3.5-9B") is hf
+        wrapped = tk.with_tinker_ids(hf, "thinkingmachines/Inkling-2-Mini")
+        assert isinstance(wrapped, tk.TinkerIdsTokenizer)
+        assert tk.with_tinker_ids(wrapped, "thinkingmachines/Inkling-2-Mini") is wrapped
+        assert tk.token_ids_source(wrapped, "thinkingmachines/Inkling-2-Mini")[1] is None
+
+    def test_missing_tinker_tokenizer_is_a_plan_note(self, monkeypatch, no_sdk):
+        monkeypatch.setattr(tk, "_tml_family_tokenizer", lambda repo: (None, None))
+        cfg = make_config(base_model="thinkingmachines/Inkling-2-Mini:peft:65536:free", lora_r=32,
+                          dataset={"source": {"source_type": "huggingface", "repo_id": "org/data"},
+                                   "format": {"format_type": "raw"}})
+        jobs = FakeJobs()
+        tk.run_training_tinker("j", cfg, jobs, settings=live_settings(live=False),
+                               tokenizer_loader=lambda c: HFStyle(),
+                               rows_loader=lambda c, u, t: [{"prompt": "a", "chosen": "b"}])
+        plan = jobs.last("metrics")["tinker_plan"]
+        assert plan["rendering"]["token_ids"] == "HF tokenizer"
+        assert any("isn't installed here" in w for w in plan["warnings"])
+
+    def test_prepare_uses_tinker_ids_and_counts_differences(self, monkeypatch, no_sdk):
+        monkeypatch.setattr(tk, "_tml_family_tokenizer", lambda repo: (FakeTml(), "fake tml"))
+        cfg = make_config(base_model="thinkingmachines/Inkling-2-Mini", lora_r=32,
+                          dataset={"source": {"source_type": "huggingface", "repo_id": "org/data"},
+                                   "format": {"format_type": "raw"}})
+        rows = [{"prompt": "<|message_user|>x ++++ y<|end_message|>", "chosen": "ok<|end_message|>"},
+                {"prompt": "<|message_user|>plain<|end_message|>", "chosen": "fine<|end_message|>"}]
+        prepared = tk.prepare_dataset(cfg, None, tokenizer_loader=lambda c: HFStyle(),
+                                      rows_loader=lambda c, u, t: rows)
+        assert isinstance(prepared.tokenizer, tk.TinkerIdsTokenizer)
+        assert 7000 in prepared.examples[0].tokens and 5000 in prepared.examples[0].tokens
+        assert prepared.token_ids.startswith("Tinker's tokenizer, fake tml")
+        assert any(n.startswith("1 of 2 rendered sequences tokenize differently") for n in prepared.notes)
+        assert prepared.parity_samples() == [r["prompt"] + r["chosen"] for r in rows]   # every row
 
 
 # ---------------------------------------------------------------- 3. truncation + tolerance
@@ -441,6 +530,46 @@ class TestLoading:
         loaded = tk.load_formatted_rows(conv_cfg(write_rows(tmp_path, rows)), None, ChatMLTokenizer())
         _, report, _ = sft(loaded)
         assert report["rows_trained"] == 2 and report["tool_calls_with_null_arguments"] == 0
+
+    @pytest.fixture
+    def load_calls(self, monkeypatch):
+        calls = []
+        real = tk._dataset_loaders
+
+        def counting(*a, **kw):
+            loader, additional = real(*a, **kw)
+            original = loader.load
+
+            def load(*la, **lkw):
+                calls.append(1)
+                return original(*la, **lkw)
+            loader.load = load
+            return loader, additional
+        monkeypatch.setattr(tk, "_dataset_loaders", counting)
+        return calls
+
+    @pytest.mark.parametrize("rows", [[MULTI, TOOL_ROW], [{"prompt": "p", "chosen": "c"}]],
+                             ids=["conversations", "flat"])
+    def test_the_dataset_is_loaded_once(self, tmp_path, load_calls, rows):
+        loaded = tk.load_formatted_rows(conv_cfg(write_rows(tmp_path, rows)), None, ChatMLTokenizer())
+        assert len(loaded) == len(rows) and len(load_calls) == 1
+
+    def test_a_failed_probe_is_a_warning_and_a_plan_note(self, tmp_path, monkeypatch, caplog, no_sdk):
+        from dataset_handlers import DatasetPipeline
+
+        def boom(self):
+            raise ValueError("schemas differ")
+        monkeypatch.setattr(DatasetPipeline, "_load_combined", boom, raising=True)
+        cfg = conv_cfg(write_rows(tmp_path, [{"prompt": "p", "chosen": "c"}]))
+        with caplog.at_level("WARNING"):
+            rows = tk.load_formatted_rows(cfg, None, ChatMLTokenizer())
+        assert rows.notes and "schemas differ" in rows.notes[0]
+        assert any("schemas differ" in r.getMessage() for r in caplog.records)
+        jobs = FakeJobs()
+        tk.run_training_tinker("j", cfg, jobs, settings=live_settings(live=False),
+                               tokenizer_loader=lambda c: ChatMLTokenizer())
+        plan = jobs.last("metrics")["tinker_plan"]
+        assert any("schemas differ" in w for w in plan["warnings"]), plan["warnings"]
 
     def test_dpo_messages_rows_get_a_clear_error(self, tmp_path):
         cfg = conv_cfg(write_rows(tmp_path, [MULTI]), training_mode="dpo")
@@ -709,7 +838,7 @@ ROWS = [
                   T("-3C", "a", "get_weather"), T("Nothing new.", "b", "search"),
                   A("-3C, and nothing new."), U("Thanks"), A("Any time.")],
      "tools": json.dumps(TOOLS)},
-    # tool result without `name` (tml_v0: bare header; the HF template would look it up by id)
+    # tool result without `name`: the HF template looks it up by tool_call_id
     {"messages": [S("Be brief."), U("Weather in Rome?"),
                   A(None, tool_calls=[call("r1", "get_weather", {"city": "Rome"})]),
                   T("25C", "r1"), A("25C.")],
@@ -718,53 +847,57 @@ ROWS = [
                   T("ok", "n", "search"), A("Found it.")], "tools": TOOLS},
     # a trailing user turn carries no loss; both sides drop it
     {"messages": [S("Sys"), U("One"), A("Uno"), U("Two")]},
+    # punctuation runs: the HF tokenizer splits these differently from Tinker's
+    {"messages": [U("Rate it ++++ + or ? .... !!"), A("C ++++ +, then ? .... done.")]},
     {"messages": [S("You are terse."), U("What is 2+2?"), A("4")]},
 ]
 
 def to_cookbook(messages, tools):
-    out = []
+    """The conversation the HF template renders, in tml_v0's message form: the tool
+    declaration first (before any system message), tool names resolved from call ids."""
+    names, out = {}, []
     for m in messages:
         m = copy.deepcopy(m)
         if m["role"] == "assistant":
+            for c in m.get("tool_calls") or []:
+                names[c["id"]] = c["function"]["name"]
             parts = []
             if m.get("reasoning_content"):
                 parts.append({"type": "thinking", "thinking": m.pop("reasoning_content")})
             if m.get("content"):
                 parts.append({"type": "text", "text": m["content"]})
             m["content"] = parts or ""
+        elif m["role"] == "tool" and not m.get("name"):
+            m["name"] = names[m["tool_call_id"]]
         out.append(m)
     if tools:
         tools = json.loads(tools) if isinstance(tools, str) else tools
-        # tinker-cookbook's OpenAI-request convention (create_conversation_prefix_with_tools,
-        # as its LiteLLM provider and capture proxy use it): first system message, then tools
-        decl = {"role": "tool_declare", "content": json.dumps(tools)}
-        out.insert(1 if out and out[0]["role"] == "system" else 0, decl)
+        out.insert(0, {"role": "tool_declare", "content": json.dumps(tools)})
     return out
 
 def cookbook(messages, tools, how):
     model_input, weights = renderer.build_supervised_example(to_cookbook(messages, tools), how, effort=0.0)
     return model_input.to_ints(), [float(w) for w in weights.tolist()][1:]
 
-r = tc.ConversationRenderer(tokenizer=hf, template_kwargs={"reasoning_effort": 0.0},
-                            layout=tc.cookbook_layout("thinkingmachines/Inkling-2-Mini"))
+tok = tk.with_tinker_ids(hf, "thinkingmachines/Inkling-2-Mini")
+assert isinstance(tok, tk.TinkerIdsTokenizer), "Tinker's tokenizer should be found locally"
+r = tc.ConversationRenderer(tokenizer=tok, template_kwargs={"reasoning_effort": 0.0})
 counts = {}
 for train_on, how in (("all_assistant", TrainOnWhat.ALL_ASSISTANT_MESSAGES),
                       ("last_assistant", TrainOnWhat.LAST_ASSISTANT_MESSAGE)):
     examples, report, _ = tc.tokenize_conversations(ROWS, r, "sft", 8192, train_on=train_on)
     assert report["rows_trained"] == len(ROWS) and not report["render_errors"], report
-    assert report["tool_results_without_name"] == 1, report
     for n, (row, seq) in enumerate(zip(ROWS, examples)):
         ids, weights = cookbook(row["messages"], row.get("tools"), how)
-        assert seq.tokens == ids, (train_on, n, hf.decode(seq.tokens), tml.decode(ids))
+        assert seq.tokens == ids, (train_on, n, tok.decode(seq.tokens), tml.decode(ids))
         assert seq.weights == weights, (train_on, n)
         counts[train_on] = counts.get(train_on, 0) + 1
 
-# The cookbook layout rules are what make rows 3 and 5 match: the plain HF template differs there.
-plain = tc.ConversationRenderer(tokenizer=hf, template_kwargs={"reasoning_effort": 0.0})
-plain_ex, _, _ = tc.tokenize_conversations(ROWS, plain, "sft", 8192)
-differs = [n for n, (row, seq) in enumerate(zip(ROWS, plain_ex))
-           if seq.tokens != cookbook(row["messages"], row.get("tools"), TrainOnWhat.ALL_ASSISTANT_MESSAGES)[0]]
-assert differs == [3, 5], differs
+# A system + tools row starts with the tool declaration, not the system message.
+(sys_tools,), _, _ = tc.tokenize_conversations([ROWS[3]], r, "sft", 8192)
+text = tok.decode(sys_tools.tokens)
+assert text.startswith("<|message_system|>tool_declare"), text[:80]
+assert text.index("get_weather") < text.index("Use tools when needed.")
 
 # DPO: only the response is trained; earlier assistant turns in the prompt are context.
 DPO = [{"prompt": [S("Use tools."), U("Hi"), A("Hello."), U("Weather in Paris?")],
@@ -780,19 +913,20 @@ for row, pair in zip(DPO, examples):
         resp = tc.as_response_messages(row[side], side)
         msgs = [dict(m, trainable=False) for m in row["prompt"]] + [dict(m, trainable=True) for m in resp]
         ids, weights = cookbook(msgs, row.get("tools"), TrainOnWhat.CUSTOMIZED)
-        assert (seq.tokens, seq.weights) == (ids, weights), (side, hf.decode(seq.tokens), tml.decode(ids))
+        assert (seq.tokens, seq.weights) == (ids, weights), (side, tok.decode(seq.tokens), tml.decode(ids))
         dpo += 1
 
 # A one-turn conversation trains on exactly the tokens the flat path does.
 flat = get_formatter("tokenizer", tokenizer=hf, strict=True, reasoning_effort=0.0).format(
     {"system": "You are terse.", "prompt": "What is 2+2?", "chosen": "4"})
-(flat_seq,), _ = tk.tokenize_rows([flat], hf, "sft", 8192)
+(flat_seq,), _ = tk.tokenize_rows([flat], tok, "sft", 8192)
 (conv_seq,), _, _ = tc.tokenize_conversations([ROWS[-1]], r, "sft", 8192)
 assert (flat_seq.tokens, flat_seq.weights) == (conv_seq.tokens, conv_seq.weights)
 
-# Rendered conversations pass the HF-vs-Tinker tokenizer parity check.
+# Every rendered conversation passes the parity check against Tinker's tokenizer.
 _, _, samples = tc.tokenize_conversations(ROWS, r, "sft", 8192)
-parity = tk.check_tokenizer_parity(hf, tml, samples)
+assert len(samples) == len(ROWS)
+parity = tk.check_tokenizer_parity(tok, tml, samples)
 assert parity.special_check.startswith("matched"), parity
 
 print(f"ok: all_assistant {counts['all_assistant']}/{len(ROWS)}, last_assistant "
@@ -814,6 +948,67 @@ class TestCookbookParity:
         if proc.returncode == 77:
             pytest.skip("tinker_cookbook or the Inkling-2-Mini tokenizer unavailable: "
                         + proc.stdout.strip()[-200:])
+        assert proc.returncode == 0 and "ok:" in proc.stdout, proc.stdout + proc.stderr
+        print(proc.stdout.strip().splitlines()[-1])
+
+
+PUNCTUATION_CHECK = r'''
+import sys
+sys.path.insert(0, sys.argv[1])
+try:
+    from tinker_cookbook import renderers
+    from tinker_cookbook.renderers import TrainOnWhat
+    from tinker_cookbook.tokenizer_utils import get_tokenizer as cookbook_tokenizer
+    from transformers import AutoTokenizer
+    hf = AutoTokenizer.from_pretrained("thinkingmachines/Inkling-2-Mini", local_files_only=True)
+    tml = cookbook_tokenizer("thinkingmachines/Inkling-2-Mini")
+    renderer = renderers.get_renderer("tml_v0", tml)
+except Exception as e:
+    print("unavailable:", type(e).__name__, e)
+    sys.exit(77)
+
+from dataset_handlers.formatters import get_formatter
+from src.remote.providers import tinker as tk
+
+RUN = " ++++ +"
+raw_tml, _ = tk._tml_family_tokenizer("thinkingmachines/Inkling-2-Mini")
+if raw_tml is None:
+    print("unavailable: Tinker's Inkling tokenizer")
+    sys.exit(77)
+hf_ids, tml_ids = hf.encode(RUN, add_special_tokens=False), raw_tml.encode_ordinary(RUN)
+assert hf_ids != tml_ids, "the HF and Tinker tokenizers now agree on this run; pick another string"
+
+tok = tk.with_tinker_ids(hf, "thinkingmachines/Inkling-2-Mini")
+assert isinstance(tok, tk.TinkerIdsTokenizer)
+assert tok.encode(RUN) == tml_ids
+
+# The flat (prompt/chosen) path trains on the ids tml_v0 would produce.
+row = {"system": "Be terse.", "prompt": f"Score:{RUN}?", "chosen": f"Fine{RUN} ? ...."}
+flat = get_formatter("tokenizer", tokenizer=hf, strict=True, reasoning_effort=0.0).format(row)
+(seq,), _ = tk.tokenize_rows([flat], tok, "sft", 4096)
+msgs = [{"role": "system", "content": row["system"]}, {"role": "user", "content": row["prompt"]},
+        {"role": "assistant", "content": [{"type": "text", "text": row["chosen"]}]}]
+model_input, weights = renderer.build_supervised_example(msgs, TrainOnWhat.LAST_ASSISTANT_MESSAGE, effort=0.0)
+assert seq.tokens == model_input.to_ints(), (seq.tokens, model_input.to_ints())
+assert seq.weights == [float(w) for w in weights.tolist()][1:]
+(hf_seq,), _ = tk.tokenize_rows([flat], hf, "sft", 4096)
+assert hf_seq.tokens != seq.tokens
+print(f"ok: {RUN!r} is {hf_ids} with HF, {tml_ids} with Tinker; flat row matches tml_v0")
+'''
+
+
+class TestPunctuationRuns:
+    """The HF tokenizer splits some punctuation runs differently from Tinker's; train on Tinker's ids."""
+
+    def test_flat_rows_use_tinkers_ids(self):
+        root = str(Path(__file__).parent.parent)
+        try:
+            proc = subprocess.run([sys.executable, "-c", PUNCTUATION_CHECK, root], capture_output=True,
+                                  text=True, timeout=300, cwd=root)
+        except subprocess.TimeoutExpired:
+            pytest.skip("Inkling-2-Mini tokenizer load timed out")
+        if proc.returncode == 77:
+            pytest.skip("Tinker's Inkling tokenizer unavailable: " + proc.stdout.strip()[-200:])
         assert proc.returncode == 0 and "ok:" in proc.stdout, proc.stdout + proc.stderr
         print(proc.stdout.strip().splitlines()[-1])
 

@@ -256,8 +256,8 @@ class TestLiveMatchesDryRun:
         assert got == expected
         assert all(1000 in seq and 1001 in seq for seq in got)          # role tokens present
         assert all(seq[-1] == 1005 for seq in got)                       # ends with the end token
-        assert live["rendering"]["tokenizer_parity"] == (
-            "plain text matched (17 segments); special tokens matched (6 via convert_tokens_to_ids)")
+        assert live["rendering"]["tokenizer_parity"] == (   # every row is checked
+            "plain text matched (25 segments); special tokens matched (6 via convert_tokens_to_ids)")
 
     def test_tml_style_tokenizer_passes(self, monkeypatch):
         # Like Tinker's tml tokenizers: special-token strings encode as plain text,

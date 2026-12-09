@@ -208,15 +208,19 @@ TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless th
   flagged in the plan, since a schema merged across rows fills missing keys
   with null. `dataset.deduplicate` is not applied to these rows; column
   mappings, `max_samples`, additional sources and `system_prompt` are.
-- **Inkling and tinker-cookbook:** for `thinkingmachines/Inkling*` models,
-  rows render exactly as tinker-cookbook's `tml_v0` renderer (what Tinker
-  serves) does, verified token for token by the test suite. Where the HF
-  template and the cookbook disagree, the cookbook wins: with both a system
-  prompt and `tools`, the tool declaration comes **after** the first system
-  message (the cookbook's OpenAI-request order; the HF template puts it
-  first), and a tool result without a `name` gets a bare tool header (the HF
-  template would look the name up by `tool_call_id`; add `name` to keep it).
-  The plan counts results without a name.
+- **Inkling and tinker-cookbook:** rows render with the model's HF chat
+  template, unchanged. For Inkling that puts the tool declaration first
+  (before any system message) and resolves a tool result's name from its
+  `tool_call_id`. The test suite checks this against tinker-cookbook's
+  `tml_v0` renderer: the same conversation gives identical tokens and loss
+  weights.
+- **Token ids:** for `thinkingmachines/*` models, the rendered text is
+  encoded with Tinker's own tokenizer when it is available locally (it comes
+  with tinker-cookbook). The HF tokenizer splits some punctuation runs
+  differently (e.g. `" ++++ +"`), and the ids have to be the ones Tinker
+  trains on. Without Tinker's tokenizer the HF ids are used and the plan
+  carries a warning; the plan's `rendering.token_ids` says which was used,
+  and a note counts the rows whose ids differ.
 - **DPO with messages:** give `prompt` as a message list and `chosen` /
   `rejected` as a string, an assistant message, or a message list (e.g. a
   tool call, its result, and the answer). Only the response's assistant

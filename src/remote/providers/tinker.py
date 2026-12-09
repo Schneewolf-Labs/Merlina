@@ -1187,26 +1187,162 @@ def load_hf_tokenizer(config: Any):
     return tokenizer
 
 
-def load_formatted_rows(config: Any, uploaded_datasets: Optional[dict], tokenizer: Any) -> List[Dict[str, Any]]:
-    """Load + format the training split locally with Merlina's dataset pipeline.
+# --------------------------------------------------------------------------
+# Token ids as Tinker makes them
+# --------------------------------------------------------------------------
+#
+# For thinkingmachines/* models Tinker does not tokenize with the HF tokenizer: its SDK's
+# get_tokenizer() returns a tml tokenizer, and tinker-cookbook's renderers use the same
+# tml-renderers tokenizers. The HF tokenizer renders the same *text*, but its pre-tokenizer
+# splits some punctuation runs differently (" ++++ +" is [" ", "++++", " +"] for HF and
+# [" ++", "++", " +"] for tml), so training on HF ids would teach the model id sequences it is
+# never served with. Text is therefore rendered with the HF chat template and encoded with
+# Tinker's tokenizer when one is available locally (no API call).
 
-    ``format_type="tokenizer"`` renders with the model's chat template in
-    strict mode: a missing template, or one that fails on a row, is an error
-    rather than a silent fallback to plain concatenated text.
+def _tml_family_tokenizer(repo: str) -> Tuple[Optional[Any], Optional[str]]:
+    """Tinker's tokenizer for a thinkingmachines/* repo, from locally installed packages."""
+    try:   # what the tinker SDK's own get_tokenizer() uses for these models
+        from tml_tokenizers.tinker_tokenizers import get_tinker_tokenizer
+        tok = get_tinker_tokenizer(repo)
+        raw = getattr(tok, "tml_tokenizer", tok)
+        if tok is not None and callable(getattr(raw, "encode_ordinary", None)) \
+                and callable(getattr(raw, "encode_special", None)):
+            return raw, f"tml_tokenizers ({type(raw).__name__})"
+    except Exception as e:
+        logger.debug("tml_tokenizers unavailable for %s: %s", repo, e)
+    try:   # what tinker-cookbook's get_tokenizer() builds (same family mapping)
+        tokenizers = importlib.import_module("tml_renderers.tokenizers")
+        name = repo.split("/", 1)[-1]
+        cls = ("H200kBaseChatTokenizer" if name in ("Inkling-2-Small", "Inkling-2-Mini")
+               else "O200kBaseChatTokenizer" if name.startswith("Inkling") else None)
+        if cls is not None:
+            return getattr(tokenizers, cls)(), f"tml_renderers ({cls})"
+    except Exception as e:
+        logger.debug("tml_renderers unavailable for %s: %s", repo, e)
+    return None, None
+
+
+class TinkerIdsTokenizer:
+    """An HF tokenizer whose ids come from Tinker's tokenizer.
+
+    Everything but token ids is the HF tokenizer's (chat template, special-token strings,
+    ``name_or_path``, ...), so rendering is unchanged. ``encode`` splits text on the HF
+    tokenizer's added-token strings: each one becomes Tinker's special-token id
+    (``encode_special``, by full string or bare name), everything between them is encoded
+    with ``encode_ordinary``. Added-token strings Tinker doesn't know stay plain text.
     """
+
+    def __init__(self, hf: Any, tml: Any, source: str):
+        self._hf = hf
+        self._tml = tml
+        self.tinker_ids_source = source
+        strings = set(_special_strings(hf))
+        decoder = getattr(hf, "added_tokens_decoder", None)
+        if isinstance(decoder, dict):
+            strings |= {str(getattr(t, "content", "")) for t in decoder.values() if getattr(t, "content", "")}
+        self._ids: Dict[str, int] = {}
+        for s in sorted(strings, key=len, reverse=True):
+            try:
+                self._ids[s] = _encode_special(lambda t: int(self._tml.encode_special(t)), s)
+            except Exception:
+                pass            # unknown to Tinker: encoded as text
+        self._strings = {v: k for k, v in self._ids.items()}
+        import re
+        self._pattern = re.compile("(" + "|".join(re.escape(t) for t in self._ids) + ")") if self._ids else None
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):     # not delegated: avoids recursion before __init__ finishes
+            raise AttributeError(name)
+        return getattr(self._hf, name)
+
+    def encode(self, text: str, add_special_tokens: bool = False, **_: Any) -> List[int]:
+        ids: List[int] = []
+        parts = self._pattern.split(text or "") if self._pattern else [text or ""]
+        for i, part in enumerate(parts):
+            if not part:
+                continue
+            ids.extend([self._ids[part]] if i % 2 else list(self._tml.encode_ordinary(part)))
+        return ids
+
+    def __call__(self, texts: Any, add_special_tokens: bool = False, **_: Any) -> Dict[str, Any]:
+        if isinstance(texts, str):
+            return {"input_ids": self.encode(texts)}
+        return {"input_ids": [self.encode(t) for t in texts]}
+
+    def decode(self, ids: Sequence[int], **_: Any) -> str:
+        out: List[str] = []
+        run: List[int] = []
+        for t in list(ids):
+            if t in self._strings:
+                if run:
+                    out.append(str(self._tml.decode(run)))
+                    run = []
+                out.append(self._strings[t])
+            else:
+                run.append(int(t))
+        if run:
+            out.append(str(self._tml.decode(run)))
+        return "".join(out)
+
+    def convert_tokens_to_ids(self, tokens: Any) -> Any:
+        if isinstance(tokens, str):
+            return self._ids.get(tokens)
+        return [self._ids.get(t) for t in tokens]
+
+    def _id_of(self, attr: str) -> Optional[int]:
+        token = getattr(self._hf, attr, None)
+        return self._ids.get(str(token)) if token else None
+
+    @property
+    def bos_token_id(self) -> Optional[int]:
+        return self._id_of("bos_token")
+
+    @property
+    def eos_token_id(self) -> Optional[int]:
+        return self._id_of("eos_token")
+
+
+def with_tinker_ids(tokenizer: Any, repo: str) -> Any:
+    """``tokenizer`` with Tinker's token ids when Tinker uses its own tokenizer for ``repo``
+    and it is installed locally; otherwise ``tokenizer`` unchanged."""
+    if not str(repo).lower().startswith("thinkingmachines/") or isinstance(tokenizer, TinkerIdsTokenizer):
+        return tokenizer
+    tml, source = _tml_family_tokenizer(repo)
+    return TinkerIdsTokenizer(tokenizer, tml, source) if tml is not None else tokenizer
+
+
+def token_ids_source(tokenizer: Any, repo: str) -> Tuple[str, Optional[str]]:
+    """``(description, warning)`` for where a run's token ids come from."""
+    if isinstance(tokenizer, TinkerIdsTokenizer):
+        return f"Tinker's tokenizer, {tokenizer.tinker_ids_source} (text rendered by the HF chat template)", None
+    if str(repo).lower().startswith("thinkingmachines/"):
+        return ("HF tokenizer", (
+            f"Tinker tokenizes '{repo}' with its own tokenizer (tml-renderers / tml-tokenizers), "
+            "which isn't installed here, so token ids come from the HF tokenizer. It splits some "
+            "punctuation runs differently (e.g. ' ++++ +'); a live run's tokenizer check would "
+            "fail on such rows. Install tinker-cookbook (it brings tml-renderers)."))
+    return "HF tokenizer", None
+
+
+class LoadedRows(list):
+    """Rows from :func:`load_formatted_rows`, plus ``notes`` for the plan."""
+    notes: List[str]
+
+    def __init__(self, rows=(), notes: Optional[List[str]] = None):
+        super().__init__(rows)
+        self.notes = list(notes or [])
+
+
+def _pipeline(config: Any, uploaded_datasets: Optional[dict], tokenizer: Any, convert_messages: bool):
     from dataset_handlers import DatasetPipeline, formatter_options, get_formatter
 
     ds = config.dataset
     fmt = ds.format.format_type
-    if (fmt or "").lower() == "tokenizer" and ds.convert_messages_format:
-        conversations = load_conversation_rows(config, uploaded_datasets, tokenizer)
-        if conversations is not None:
-            return conversations
-    loader, additional = _dataset_loaders(config, uploaded_datasets, ds.convert_messages_format)
+    loader, additional = _dataset_loaders(config, uploaded_datasets, convert_messages)
     formatter = get_formatter(format_type=fmt, custom_templates=ds.format.custom_templates,
                               tokenizer=tokenizer if fmt == "tokenizer" else None,
                               **formatter_options(ds.format), strict=True)
-    pipeline = DatasetPipeline(
+    return DatasetPipeline(
         loader=loader,
         formatter=formatter,
         column_mapping=ds.column_mapping,
@@ -1215,7 +1351,7 @@ def load_formatted_rows(config: Any, uploaded_datasets: Optional[dict], tokenize
         seed=config.seed,
         shuffle=config.shuffle_dataset,
         training_mode=config.training_mode,
-        convert_messages_format=ds.convert_messages_format,
+        convert_messages_format=convert_messages,
         additional_loaders=additional or None,
         deduplicate=ds.deduplicate,
         dedupe_strategy=ds.dedupe_strategy,
@@ -1223,8 +1359,41 @@ def load_formatted_rows(config: Any, uploaded_datasets: Optional[dict], tokenize
         system_prompt_mode=ds.system_prompt_mode,
         tokenizer=tokenizer,
     )
-    train_dataset, _ = pipeline.prepare()
-    return [dict(row) for row in train_dataset]
+
+
+def load_formatted_rows(config: Any, uploaded_datasets: Optional[dict], tokenizer: Any) -> List[Dict[str, Any]]:
+    """Load + format the training split locally with Merlina's dataset pipeline.
+
+    ``format_type="tokenizer"`` renders with the model's chat template in
+    strict mode: a missing template, or one that fails on a row, is an error
+    rather than a silent fallback to plain concatenated text.
+
+    With ``format_type="tokenizer"`` the dataset is loaded once without converting
+    ``messages`` rows; conversation rows (see :func:`conversation_rows`) are returned as
+    they are, anything else is formatted from that same load.
+    """
+    ds = config.dataset
+    if (ds.format.format_type or "").lower() != "tokenizer" or not ds.convert_messages_format:
+        train_dataset, _ = _pipeline(config, uploaded_datasets, tokenizer, ds.convert_messages_format).prepare()
+        return LoadedRows(dict(row) for row in train_dataset)
+
+    pipeline = _pipeline(config, uploaded_datasets, tokenizer, False)
+    try:
+        raw = pipeline._load_combined()     # loaded and column-mapped, messages not converted
+    except Exception as e:
+        # e.g. sources with different schemas. The regular path converts messages rows
+        # source by source, i.e. flattens them; say so rather than doing it quietly.
+        note = (f"Couldn't load the dataset as one table to look for conversation (messages) rows "
+                f"({e}); it was loaded the regular way, which flattens messages rows into one "
+                "prompt and one completion.")
+        logger.warning("Tinker: %s", note)
+        train_dataset, _ = _pipeline(config, uploaded_datasets, tokenizer, True).prepare()
+        return LoadedRows((dict(row) for row in train_dataset), notes=[note])
+    conversations = conversation_rows(raw, config)
+    if conversations is not None:
+        return LoadedRows(conversations)
+    # Not messages rows, so conversion would have been a no-op: format this same load.
+    return LoadedRows(dict(row) for row in pipeline._finalize(raw))
 
 
 def _dataset_loaders(config: Any, uploaded_datasets: Optional[dict], convert_messages: bool):
@@ -1252,32 +1421,20 @@ def _with_system_prompt(messages: List[Dict[str, Any]], text: str, mode: str) ->
     return msgs
 
 
-def load_conversation_rows(config: Any, uploaded_datasets: Optional[dict],
-                           tokenizer: Any) -> Optional[List[Dict[str, Any]]]:
+def conversation_rows(raw: Any, config: Any) -> Optional[List[Dict[str, Any]]]:
     """Message-list rows for the Tinker conversation path, or None for flat datasets.
 
-    SFT: rows with a ``messages`` column (OpenAI roles, ``tool_calls``, tool results,
-    ``reasoning_content``) and an optional ``tools`` column. DPO: ``prompt`` as a message list
-    plus ``chosen`` / ``rejected``. Column mappings, additional sources, ``max_samples`` and
-    ``system_prompt`` apply as on the flat path; ``deduplicate`` does not (the plan notes it).
-    Rows are returned unrendered; :func:`prepare_dataset` renders them whole.
+    ``raw`` is the loaded, column-mapped dataset (messages not converted). SFT: rows with a
+    ``messages`` column (OpenAI roles, ``tool_calls``, tool results, ``reasoning_content``)
+    and an optional ``tools`` column. DPO: ``prompt`` as a message list plus ``chosen`` /
+    ``rejected``. ``max_samples`` and ``system_prompt`` apply as on the flat path;
+    ``deduplicate`` does not (the plan notes it). The shape is read from the column names
+    and the first row. Rows are returned unrendered; :func:`prepare_dataset` renders them.
     """
-    from dataset_handlers import DatasetPipeline, RawFormatter
     from dataset_handlers.messages_converter import has_messages_format
     from .tinker_conversations import _is_message_list
 
     ds = config.dataset
-    loader, additional = _dataset_loaders(config, uploaded_datasets, False)
-    probe = DatasetPipeline(loader=loader, formatter=RawFormatter(), column_mapping=ds.column_mapping,
-                            test_size=0.0, max_samples=ds.max_samples, seed=config.seed,
-                            training_mode=config.training_mode, convert_messages_format=False,
-                            additional_loaders=additional or None, tokenizer=tokenizer)
-    try:
-        raw = probe._load_combined()     # loaded and column-mapped, not converted or formatted
-    except Exception as e:
-        # e.g. sources with different schemas; the regular path reports its own error.
-        logger.debug("Conversation probe could not load the dataset (%s); using the flat path", e)
-        return None
     if not len(raw):
         return None
     mode = config.training_mode.lower()
@@ -1317,9 +1474,11 @@ class PreparedDataset:
     stats: DatasetStats
     notes: List[str] = field(default_factory=list)
     samples: Optional[List[str]] = None   # rendered texts for the parity check (conversation rows)
+    token_ids: str = "HF tokenizer"       # where the ids come from (plan rendering.token_ids)
 
     def parity_samples(self) -> List[str]:
-        return self.samples if self.samples is not None else _parity_samples(self.rows)
+        """Every rendered sequence: the tokenizer check before step 1 covers all rows."""
+        return self.samples if self.samples is not None else _parity_samples(self.rows, limit=len(self.rows))
 
     def check_rows(self, tolerance: Optional[float]) -> None:
         """Raise ``PromptTruncationError`` when too many rows lose tokens (flat) or turns."""
@@ -1333,7 +1492,7 @@ class PreparedDataset:
 
 def conversation_renderer(config: Any, tokenizer: Any):
     """The renderer for messages rows: the model's chat template with the job's options."""
-    from .tinker_conversations import ConversationRenderer, cookbook_layout
+    from .tinker_conversations import ConversationRenderer
 
     fmt_cfg = config.dataset.format
     if (fmt_cfg.format_type or "").lower() != "tokenizer":
@@ -1351,7 +1510,6 @@ def conversation_renderer(config: Any, tokenizer: Any):
         template_kwargs={"reasoning_effort": effort} if effort is not None else {},
         enable_thinking=True if thinking is None else bool(thinking),
         auto_detect_thinking=bool(getattr(fmt_cfg, "auto_detect_thinking", True)),
-        layout=cookbook_layout(hf_model_id(config.base_model)),
     )
 
 
@@ -1385,7 +1543,9 @@ def _template_text(tokenizer: Any) -> str:
 def prepare_dataset(config: Any, uploaded_datasets: Optional[dict], *,
                     tokenizer_loader: Callable[[Any], Any],
                     rows_loader: Callable[[Any, Optional[dict], Any], List[Dict[str, Any]]]) -> PreparedDataset:
-    """Render and tokenize the training split with the base model's HF tokenizer.
+    """Render the training split with the base model's HF chat template and tokenize it with
+    the ids Tinker uses (:func:`with_tinker_ids`; the HF tokenizer's own ids when Tinker's
+    tokenizer isn't installed, with a plan note).
 
     The one code path for dry runs and live runs. Raises if the tokenizer
     can't be loaded (live runs need it; dry runs report it).
@@ -1400,6 +1560,11 @@ def prepare_dataset(config: Any, uploaded_datasets: Optional[dict], *,
             "must be loadable (set hf_token for gated repos)."
         ) from e
     notes: List[str] = []
+    hf_tokenizer = tokenizer
+    tokenizer = with_tinker_ids(tokenizer, repo)
+    ids_from, ids_warning = token_ids_source(tokenizer, repo)
+    if ids_warning:
+        notes.append(ids_warning)
     fmt = (config.dataset.format.format_type or "").lower()
     effort = getattr(config.dataset.format, "reasoning_effort", None)
     if fmt == "tokenizer" and effort is None and "reasoning_effort" in _template_text(tokenizer):
@@ -1407,17 +1572,28 @@ def prepare_dataset(config: Any, uploaded_datasets: Optional[dict], *,
             f"The chat template of '{repo}' takes a reasoning_effort and none is set "
             "(dataset.format.reasoning_effort), so rows are rendered at the template's default effort.")
     rows = rows_loader(config, uploaded_datasets, tokenizer)
+    notes.extend(getattr(rows, "notes", None) or [])
     from .tinker_conversations import is_conversation_row
     if rows and is_conversation_row(rows[0]):
         examples, stats, samples = tokenize_conversation_rows(rows, tokenizer, config)
         if getattr(config.dataset, "deduplicate", False):
             notes.append("dataset.deduplicate is not applied to conversation (messages) rows.")
-        return PreparedDataset(tokenizer=tokenizer, rows=rows, examples=examples, stats=stats,
-                               notes=notes, samples=samples)
-    examples, stats = tokenize_rows(rows, tokenizer, config.training_mode, config.max_length,
-                                    max_prompt_length=getattr(config, "max_prompt_length", None),
-                                    prompt_truncation=getattr(config, "prompt_truncation", None))
-    return PreparedDataset(tokenizer=tokenizer, rows=rows, examples=examples, stats=stats, notes=notes)
+        prepared = PreparedDataset(tokenizer=tokenizer, rows=rows, examples=examples, stats=stats,
+                                   notes=notes, samples=samples, token_ids=ids_from)
+    else:
+        examples, stats = tokenize_rows(rows, tokenizer, config.training_mode, config.max_length,
+                                        max_prompt_length=getattr(config, "max_prompt_length", None),
+                                        prompt_truncation=getattr(config, "prompt_truncation", None))
+        prepared = PreparedDataset(tokenizer=tokenizer, rows=rows, examples=examples, stats=stats,
+                                   notes=notes, token_ids=ids_from)
+    if tokenizer is not hf_tokenizer:
+        texts = prepared.parity_samples()
+        differ = sum(1 for t in texts if _encode(hf_tokenizer, t) != _encode(tokenizer, t))
+        if differ:
+            notes.append(f"{differ} of {len(texts)} rendered sequences tokenize differently with the HF "
+                         "tokenizer (it splits some punctuation runs differently); training uses Tinker's "
+                         "ids, as its own pipeline does.")
+    return prepared
 
 
 MAX_PREVIEW_ROWS = 50
@@ -1444,7 +1620,7 @@ def preview_rendering(config: Any, num_rows: int, uploaded_datasets: Optional[di
     cfg.dataset.max_samples = min(n, cfg.dataset.max_samples or n)
     repo = hf_model_id(cfg.base_model)
     try:
-        tokenizer = tokenizer_loader(cfg)
+        tokenizer = with_tinker_ids(tokenizer_loader(cfg), repo)
     except Exception as e:
         raise ProviderError(f"Couldn't load the HuggingFace tokenizer for '{repo}' ({e}).") from e
     try:
@@ -1494,7 +1670,7 @@ def preview_rendering(config: Any, num_rows: int, uploaded_datasets: Optional[di
                 for label, seq in zip(("chosen", "rejected"), seqs):
                     entry["sequences"].append(sequence(label, seq.tokens, seq.weights, status))
         out.append(entry)
-    return {"tokenizer": repo, "row_kind": "conversation" if conversation else "prompt_completion",
+    return {"tokenizer": repo, "token_ids": token_ids_source(tokenizer, repo)[0], "row_kind": "conversation" if conversation else "prompt_completion",
             "train_on": train_on_setting(cfg) if conversation else None,
             "max_length": max_length, "rows": out}
 
@@ -1725,6 +1901,7 @@ def run_training_tinker(
             prepared = prepare_dataset(config, uploaded_datasets, tokenizer_loader=tokenizer_loader,
                                        rows_loader=rows_loader)
             plan = provider.plan(config, dataset_stats=prepared.stats)
+            plan.rendering["token_ids"] = prepared.token_ids
             plan.warnings.extend(prepared.notes)
             from src.prompt_budget import PromptTruncationError
             try:

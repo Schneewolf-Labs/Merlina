@@ -23,21 +23,12 @@ from assistant turns before the last user message; some fold tool results into n
 turns). There is then no honest answer to "which tokens are turn ``i``", so the row is an error
 with a message saying so, counted against ``prompt_truncation_tolerance``.
 
-**tinker-cookbook parity (Inkling / tml_v0).** Tinker serves Inkling through tinker-cookbook's
-``tml_v0`` renderer, and the HF template disagrees with it on two constructs. Where they
-disagree we follow the cookbook (``layout="tml_v0"``, chosen for ``thinkingmachines/Inkling*``):
+**Plain chat template, no per-model overrides.** Inkling rows render exactly as the HF template
+does (tool declaration first, tool names resolved from ``tool_call_id``), which is what Tinker's
+known-good Inkling data uses and what tinker-cookbook's ``tml_v0`` renderer produces for the same
+message order. ``tests/test_tinker_conversations.py`` checks that token for token.
 
-* *Tool declarations with a system prompt.* The HF template always emits the tool declaration
-  first; the cookbook's OpenAI-request conversion (``create_conversation_prefix_with_tools``,
-  used by its LiteLLM provider and capture proxy) puts the first system message first, then the
-  declaration. The declaration block is still rendered by the HF template (never hand-written);
-  it is moved after the first system message, and the move is verified to be a pure
-  reordering of the template's own blocks.
-* *Tool results without a ``name``.* The HF template looks the tool name up from the matching
-  ``tool_call_id``; the cookbook renders the bare tool header. Such results are rendered
-  without the ``tool_call_id`` lookup, and the plan counts them.
-
-Messages after the last assistant message carry no loss and are dropped (the cookbook drops
+Messages after the last assistant message carry no loss and are dropped (tinker-cookbook drops
 them too). Nothing here imports the Tinker SDK.
 """
 
@@ -57,11 +48,6 @@ MAX_REPORTED_ERRORS = 5
 
 class ConversationError(ValueError):
     """A row can't be rendered with a trustworthy loss mask; it is skipped and counted."""
-
-
-def cookbook_layout(hf_repo: str) -> Optional[str]:
-    """The tinker-cookbook renderer whose conventions override the HF template, if any."""
-    return "tml_v0" if str(hf_repo).lower().startswith("thinkingmachines/inkling") else None
 
 
 # --------------------------------------------------------------------------
@@ -130,8 +116,7 @@ def _normalize_call(call: Any, where: str) -> Dict[str, Any]:
     return out
 
 
-def normalize_messages(messages: Any, *, layout: Optional[str] = None,
-                       counters: Optional[Dict[str, int]] = None) -> List[Dict[str, Any]]:
+def normalize_messages(messages: Any, *, counters: Optional[Dict[str, int]] = None) -> List[Dict[str, Any]]:
     """Validate OpenAI-style messages and put them in the shape chat templates expect.
 
     Arrow-backed datasets fill missing fields with None, so None-valued keys are dropped;
@@ -173,11 +158,6 @@ def normalize_messages(messages: Any, *, layout: Optional[str] = None,
                 msg.pop(key, None)
             if content is None:
                 msg["content"] = ""
-        if role == "tool" and layout == "tml_v0" and not msg.get("name") and msg.get("tool_call_id"):
-            # tinker-cookbook's tml_v0 renders a tool result's header from its `name` only;
-            # the HF template would look the name up via tool_call_id. Follow the cookbook.
-            msg.pop("tool_call_id")
-            _count(counters, "tool_results_without_name")
         out.append(msg)
     return out
 
@@ -210,7 +190,6 @@ class ConversationRenderer:
     template_kwargs: Dict[str, Any] = field(default_factory=dict)  # reasoning_effort, ...
     enable_thinking: bool = True          # static value (auto_detect_thinking off)
     auto_detect_thinking: bool = True     # per row: on iff an assistant turn reasons
-    layout: Optional[str] = None          # "tml_v0": follow tinker-cookbook where it differs
 
     def _thinking(self, messages: Sequence[Dict[str, Any]]) -> bool:
         if not self.auto_detect_thinking:
@@ -235,26 +214,7 @@ class ConversationRenderer:
 
     def render(self, messages: Sequence[Dict[str, Any]], tools: Optional[list],
                add_generation_prompt: bool, thinking: bool) -> str:
-        if not (self.layout == "tml_v0" and tools and messages and messages[0]["role"] == "system"):
-            return self._apply(messages, tools, add_generation_prompt, thinking)
-        # tinker-cookbook order: first system message, then the tool declaration. Every block
-        # still comes from the template; we only check it is a pure reordering and move one.
-        with_tools = self._apply(messages, tools, add_generation_prompt, thinking)
-        without = self._apply(messages, None, add_generation_prompt, thinking)
-        # The first system message's own block: rendering it twice adds exactly one copy.
-        once = self._apply(messages[:1], None, False, thinking)
-        twice = self._apply([messages[0], messages[0]], None, False, thinking)
-        system_block = twice[:len(twice) - len(once)]
-        if not (with_tools.endswith(without) and twice == system_block + once and system_block):
-            raise ConversationError("the chat template's tool declaration or system prompt isn't a "
-                                    "separate block, so the declaration can't be placed after the "
-                                    "system prompt as tinker-cookbook does")
-        declaration = with_tools[:len(with_tools) - len(without)]
-        if not without.startswith(system_block):
-            raise ConversationError("the system prompt's rendering isn't a prefix of the "
-                                    "conversation's, so the tool declaration can't be placed "
-                                    "after it as tinker-cookbook does")
-        return system_block + declaration + without[len(system_block):]
+        return self._apply(messages, tools, add_generation_prompt, thinking)
 
 
 @dataclass
@@ -379,14 +339,14 @@ def render_row(renderer: ConversationRenderer, row: Dict[str, Any], mode: str, t
         for side in ("chosen", "rejected"):
             prompt = list(row["prompt"])
             msgs = normalize_messages(prompt + as_response_messages(row.get(side), side),
-                                      layout=renderer.layout, counters=counters)
+                                      counters=counters)
             # Only the response is trained; earlier assistant turns in the prompt are context.
             trained = trained_indices(msgs, "all_assistant", first=len(prompt))
             if not trained:
                 raise ConversationError(f"{side} has no assistant message")
             out.append((side, render_conversation(renderer, msgs, tools, trained)))
         return out
-    msgs = normalize_messages(row.get("messages"), layout=renderer.layout, counters=counters)
+    msgs = normalize_messages(row.get("messages"), counters=counters)
     return [("chosen", render_conversation(renderer, msgs, tools, trained_indices(msgs, train_on)))]
 
 
@@ -402,7 +362,8 @@ def tokenize_conversations(rows: Sequence[Dict[str, Any]], renderer: Conversatio
 
     ``examples`` are ``TokenizedSequence`` (SFT) or ``(chosen, rejected)`` pairs (DPO), as
     :func:`src.remote.providers.tinker.tokenize_rows` returns. ``report`` counts every row
-    that was not trained in full; ``samples`` are rendered texts for the tokenizer parity check.
+    that was not trained in full; ``samples`` are the rendered texts of every trained sequence
+    (for the tokenizer parity check).
     DPO pairs that don't fit ``max_length`` are dropped whatever ``prompt_truncation`` says, so
     both sides of a pair always see the same conversation.
     """
@@ -437,8 +398,7 @@ def tokenize_conversations(rows: Sequence[Dict[str, Any]], renderer: Conversatio
             weights = conv.token_weights()
             seqs.append(TokenizedSequence(tokens=conv.tokens, weights=weights[1:]))
             turns += len(conv.spans)
-        if len(samples) < 2:
-            samples.extend(conv.text for conv, _ in fitted)
+        samples.extend(conv.text for conv, _ in fitted)
         examples.append(tuple(seqs) if mode == "dpo" else seqs[0])
 
     rows_n = len(rows)
@@ -456,10 +416,8 @@ def tokenize_conversations(rows: Sequence[Dict[str, Any]], renderer: Conversatio
         "truncation": "drop" if mode == "dpo" else (prompt_truncation or "keep_end"),
         "tokens": _percentiles(lengths),
         "unusable_fraction": (unusable / rows_n) if rows_n else 0.0,
-        "tool_results_without_name": counters.get("tool_results_without_name", 0),
         "tool_calls_with_null_arguments": counters.get("tool_calls_with_null_arguments", 0),
         "tools_with_null_values": counters.get("tools_with_null_values", 0),
-        "layout": renderer.layout or "chat_template",
     }
     return examples, report, samples
 
@@ -479,10 +437,6 @@ def format_report(report: Dict[str, Any]) -> str:
     if report["rows_cut_to_fit"]:
         parts.append(f"{report['rows_cut_to_fit']} rows cut after the last assistant turn that "
                      "fits (keep_start)")
-    if report.get("tool_results_without_name"):
-        parts.append(f"{report['tool_results_without_name']} tool results have no `name` and render "
-                     "with a bare tool header, as tinker-cookbook's tml_v0 does (add `name` to "
-                     "include the tool name)")
     nulls = report.get("tool_calls_with_null_arguments", 0) + report.get("tools_with_null_values", 0)
     if nulls:
         parts.append(f"{nulls} tool calls/schemas contain null values, which are trained as `null`. "
@@ -495,7 +449,7 @@ def format_report(report: Dict[str, Any]) -> str:
 def has_notes(report: Dict[str, Any]) -> bool:
     """Whether the report has anything the plan should warn about."""
     return any(report.get(k) for k in ("render_errors", "rows_dropped_too_long", "rows_cut_to_fit",
-                                       "tool_results_without_name", "tool_calls_with_null_arguments",
+                                       "tool_calls_with_null_arguments",
                                        "tools_with_null_values"))
 
 
