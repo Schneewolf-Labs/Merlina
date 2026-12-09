@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Tinker: multi-turn and tool-calling rows.** With `format_type: "tokenizer"`, `messages`
+  rows (system/user/assistant/tool, assistant `tool_calls`, optional `tools` schemas and
+  `reasoning_content`) are no longer flattened on Tinker. Each conversation is rendered once
+  with the chat template and loss goes on the assistant turns (`remote.train_on`:
+  `"all_assistant"` default, or `"last_assistant"`). Turn spans come from prefix renders that
+  must be exact token prefixes; rows where they aren't are errors, never guesses. Rows use the
+  model's HF template as is (for Inkling: tool declaration first, tool names looked up by
+  `tool_call_id`), which matches tinker-cookbook's `tml_v0` token for token for the same
+  conversation (tested). DPO accepts a message-list
+  `prompt` with string/message `chosen`/`rejected`. Rows that don't fit `max_length` are
+  dropped (a trained turn is never cut) and count against `prompt_truncation_tolerance`.
+- **Tinker: run id and plan preview.** Jobs record the Tinker training run id in
+  `metrics.tinker.run_id`. `POST /remote/plan?preview_rows=N` (1-50) returns the first N rows
+  rendered, split into trained / untrained segments with token counts; it never calls Tinker.
+- **Tinker: token ids from Tinker's own tokenizer.** Text is still rendered with the HF chat
+  template, but for `thinkingmachines/*` models it is encoded with Tinker's tokenizer when it
+  is installed locally (it ships with tinker-cookbook), since the HF tokenizer splits some
+  punctuation runs (e.g. `" ++++ +"`) into different ids. Without it the HF ids are used and
+  the plan says so. The tokenizer parity check now covers every rendered row.
+- **Tinker: `"all-linear"` in `target_modules`** now means attention + MLP + unembedding
+  (Tinker's meaning); the plan shows `train_unembed` and why.
 - **`dataset.format.reasoning_effort`.** Passed to the model's chat template as
   `reasoning_effort` (format `"tokenizer"`), e.g. Inkling's thinking-effort header. Unset
   keeps the template's default.

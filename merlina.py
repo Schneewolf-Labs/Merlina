@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Literal, Optional, Dict, Any, List, Union
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse
@@ -575,6 +575,12 @@ class RemoteComputeConfig(BaseModel):
                     "TINKER_MAX_COST_USD). A live run is refused if its estimated cost exceeds "
                     "it, and stops (state saved) if the running estimate would pass it. Live "
                     "Tinker runs with no cap at all are refused."
+    )
+    train_on: Literal["all_assistant", "last_assistant"] = Field(
+        "all_assistant",
+        description="Tinker only: for `messages` (multi-turn / tool-call) rows, which assistant "
+                    "turns carry loss: every one ('all_assistant') or only the last "
+                    "('last_assistant'). System, user and tool turns and tool schemas never do."
     )
     merge_strategy: Literal["auto", "local", "remote", "skip"] = Field(
         "auto",
@@ -1630,7 +1636,15 @@ async def list_remote_gpu_offers(provider: str = "runpod"):
 
 
 @app.post("/remote/plan")
-async def preview_remote_plan(config: TrainingConfig):
+async def preview_remote_plan(
+    config: TrainingConfig,
+    preview_rows: int = Query(
+        0, ge=0, le=50,
+        description="Tinker only: also render the first N dataset rows exactly as a run would "
+                    "(model's HF tokenizer, same truncation) and return them under `preview`, "
+                    "each as text segments marked trained / not trained, with token counts. "
+                    "Loads the tokenizer and data locally; never calls Tinker."),
+):
     """
     Preview the remote run plan for a config without provisioning anything:
     MoE-aware sizing, the instance the advisor would rent, estimated cost
@@ -1651,12 +1665,25 @@ async def preview_remote_plan(config: TrainingConfig):
     if config.remote.provider == "tinker":
         # Hosted API: nothing to size or rent. The plan is a pure dry run —
         # it never calls Tinker, even when TINKER_LIVE_ENABLED is set.
-        from src.remote.providers.tinker import build_tinker_plan
+        from src.remote.providers.tinker import build_tinker_plan, preview_rendering
         try:
             plan = await asyncio.to_thread(build_tinker_plan, config, settings=settings)
         except ProviderError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        return plan.to_dict()
+        result = plan.to_dict()
+        if preview_rows:
+            # The plan stands on its own; a data problem is reported next to it.
+            try:
+                result["preview"] = await asyncio.to_thread(
+                    preview_rendering, config, preview_rows, uploaded_datasets)
+            except Exception as e:
+                logger.warning(f"Tinker plan preview failed: {e}")
+                result["preview"] = {"error": str(e), "rows": []}
+        return result
+
+    if preview_rows:
+        raise HTTPException(status_code=400,
+                            detail="preview_rows is only supported for remote.provider='tinker'.")
 
     offers = None
     if settings.runpod_api_key:

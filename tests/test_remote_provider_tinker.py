@@ -248,7 +248,9 @@ class TestPlan:
         plan = tk.build_tinker_plan(make_config(lora_r=16, target_modules=["q_proj", "v_proj"],
                                                 modules_to_save=["embed_tokens"]),
                                     settings=live_settings())
+        reason = plan.lora.pop("train_unembed_reason")
         assert plan.lora == {"rank": 16, "train_attn": True, "train_mlp": False, "train_unembed": False}
+        assert reason.startswith("off:") and "'lm_head'" in reason and "all-linear" in reason
         assert any("widened" in w for w in plan.warnings)
         assert any("embed_tokens" in w for w in plan.warnings)
 

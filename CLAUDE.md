@@ -619,6 +619,16 @@ no form UI yet — `form_config.js` emits `remote: null`).
   Tests (`tests/test_remote_provider_tinker.py`) fake the SDK — never call it.
   Setup calls run under a watchdog (`_within`): a billing-blocked account
   gets 402s the SDK retries forever.
+  `providers/tinker_conversations.py` renders `messages` rows (multi-turn,
+  tool calls) whole with the chat template and masks loss per assistant
+  turn via prefix renders that must be exact token prefixes (never guess).
+  No per-model layout overrides: the HF template's text is the truth
+  (Inkling: tool declaration first, tool names by `tool_call_id`). For
+  `thinkingmachines/*` the text is encoded with Tinker's tokenizer
+  (`TinkerIdsTokenizer`, from tml_tokenizers/tml_renderers) when installed,
+  since HF ids differ on some punctuation runs; otherwise HF ids + a plan
+  warning. `tests/test_tinker_conversations.py` checks tokens and weights
+  against the real cookbook renderer (skipped if unavailable).
 - `src/tinker_export.py` (CLI `merlina tinker export|ls`) — Tinker run ->
   cookbook download + PEFT conversion -> `models/<name>` on storage tiers
   (`S3ArtifactStore` with each tier's own fs) and/or the Hub -> verify by
