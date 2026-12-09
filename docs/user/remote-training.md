@@ -184,6 +184,67 @@ TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless th
   plan's `prompt_budget` holds the same truncation report the local runners
   store, and a live run is refused (nothing sent) when more than
   `prompt_truncation_tolerance` of the rows would lose prompt tokens.
+- **Multi-turn and tool-calling rows (SFT):** with `format_type:
+  "tokenizer"`, rows with a `messages` list (OpenAI roles `system` / `user`
+  / `assistant` / `tool`, assistant `tool_calls`, tool results with
+  `tool_call_id` / `name`, optional `reasoning_content`) and an optional
+  `tools` column (function schemas) are **not flattened** on Tinker. Each
+  conversation is rendered once with the model's chat template (`tools`,
+  `reasoning_effort` and `enable_thinking` passed through), and loss goes on
+  the assistant turns: `remote.train_on: "all_assistant"` (default) trains
+  every assistant turn, `"last_assistant"` only the last. A turn's trained
+  tokens run from its role header (unless the template puts the header in
+  the generation prompt, as ChatML does) through its end-of-turn tokens,
+  exactly as for single-turn rows; system and user turns, tool results and
+  tool schemas carry no loss, and messages after the last assistant turn are
+  dropped. Turns are found by rendering each prefix of the conversation and
+  requiring it to be an exact token prefix of the whole rendering. Some
+  templates render an earlier turn differently depending on what follows
+  it: Qwen3-style templates drop `reasoning_content` from assistant turns
+  before the last user message. Such rows can't be masked honestly and are
+  **errors**, not guesses (`train_on: "last_assistant"` usually works for
+  them, since the last turn is never rewritten). Store tool-call `arguments`
+  and `tools` as JSON strings or objects; null values inside them are
+  flagged in the plan, since a schema merged across rows fills missing keys
+  with null. `dataset.deduplicate` is not applied to these rows; column
+  mappings, `max_samples`, additional sources and `system_prompt` are.
+- **Inkling and tinker-cookbook:** for `thinkingmachines/Inkling*` models,
+  rows render exactly as tinker-cookbook's `tml_v0` renderer (what Tinker
+  serves) does, verified token for token by the test suite. Where the HF
+  template and the cookbook disagree, the cookbook wins: with both a system
+  prompt and `tools`, the tool declaration comes **after** the first system
+  message (the cookbook's OpenAI-request order; the HF template puts it
+  first), and a tool result without a `name` gets a bare tool header (the HF
+  template would look the name up by `tool_call_id`; add `name` to keep it).
+  The plan counts results without a name.
+- **DPO with messages:** give `prompt` as a message list and `chosen` /
+  `rejected` as a string, an assistant message, or a message list (e.g. a
+  tool call, its result, and the answer). Only the response's assistant
+  messages are trained; earlier assistant turns in the prompt are context.
+  DPO rows with only a `messages` column are rejected (they have no
+  rejected response).
+- **Long conversations:** a trained turn is never cut. With
+  `prompt_truncation: "keep_end"` (default) or `"drop"`, a conversation
+  longer than `max_length` is dropped; with `"keep_start"` it keeps the
+  start up to the end of the last assistant turn that fits whole (dropped if
+  none fits). DPO pairs that don't fit are dropped. `max_prompt_length` does
+  not apply. Rows dropped, cut, or failing to render all count against
+  `prompt_truncation_tolerance`; above it a live run is refused before
+  anything is sent. The plan's `conversations` block has the counts, token
+  percentiles and the first errors.
+- **Preview the render before submitting:** `POST
+  /remote/plan?preview_rows=N` (1-50) also loads the first N rows and
+  returns them under `preview`, rendered and tokenized exactly as a run
+  would: per sequence, `segments` of text marked `trained: true/false`, with
+  token counts and a status (`ok` / `cut` / `dropped`). It loads the HF
+  tokenizer and the data locally and never calls Tinker. A data problem is
+  reported as `preview.error` next to the plan.
+- **LoRA targets and the unembedding:** `target_modules` map onto Tinker's
+  `train_attn` / `train_mlp` / `train_unembed`. The unembedding (`lm_head`)
+  is off unless `target_modules` (or `modules_to_save`) names `lm_head`;
+  `"all-linear"` in `target_modules` means attention + MLP + unembedding, as
+  on Tinker (PEFT's local `"all-linear"` excludes `lm_head`). The plan's
+  `lora.train_unembed_reason` says which setting turned it on, or how to.
 - **Free tier:** model ids ending in `:free` (e.g.
   `thinkingmachines/Inkling-2-Mini:peft:65536:free`) are planned at $0 and
   need no cost cap (the running guard still runs, against $0). They allow

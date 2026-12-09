@@ -72,6 +72,7 @@ logger = logging.getLogger(__name__)
 SUPPORTED_MODES = ("sft", "dpo")
 ATTN_MODULES = {"q_proj", "k_proj", "v_proj", "o_proj"}
 MLP_MODULES = {"gate_proj", "up_proj", "down_proj"}
+ALL_LINEAR = "all-linear"   # Tinker: attention + MLP + unembedding
 
 # Train/prefill list prices, USD per 1M tokens, at each model's shortest
 # context tier (promotional discounts included as listed). Estimates only:
@@ -291,27 +292,48 @@ def lookup_price(base_model: str) -> Optional[Dict[str, float]]:
 
 
 def _lora_targets(config: Any) -> Tuple[Dict[str, Any], List[str]]:
-    """Map Merlina's per-module LoRA targets onto Tinker's coarse switches."""
+    """Map Merlina's per-module LoRA targets onto Tinker's coarse switches.
+
+    ``"all-linear"`` in ``target_modules`` means what it means on Tinker: attention, MLP and
+    the unembedding (``lm_head``). PEFT's ``"all-linear"`` excludes the output layer, so the
+    plan says so when it is used. Otherwise ``lm_head`` is trained only when
+    ``target_modules`` or ``modules_to_save`` names it; ``lora["train_unembed_reason"]``
+    says which, or how to turn it on.
+    """
     targets = set(getattr(config, "target_modules", None) or [])
     to_save = set(getattr(config, "modules_to_save", None) or [])
+    all_linear = ALL_LINEAR in targets
     lora = {
         "rank": int(getattr(config, "lora_r", 32)),
-        "train_attn": bool(targets & ATTN_MODULES),
-        "train_mlp": bool(targets & MLP_MODULES),
-        "train_unembed": "lm_head" in targets or "lm_head" in to_save,
+        "train_attn": all_linear or bool(targets & ATTN_MODULES),
+        "train_mlp": all_linear or bool(targets & MLP_MODULES),
+        "train_unembed": all_linear or "lm_head" in targets or "lm_head" in to_save,
     }
+    if all_linear:
+        reason = f"on: target_modules has '{ALL_LINEAR}' (on Tinker: attention + MLP + unembedding)"
+    elif "lm_head" in targets:
+        reason = "on: target_modules has 'lm_head'"
+    elif "lm_head" in to_save:
+        reason = "on: modules_to_save has 'lm_head'"
+    else:
+        reason = (f"off: lm_head is not trained. To train it (Tinker's train_unembed), add 'lm_head' "
+                  f"to target_modules, or use '{ALL_LINEAR}' for attention + MLP + unembedding.")
+    lora["train_unembed_reason"] = reason
     warnings: List[str] = []
+    if all_linear:
+        warnings.append(f"target_modules '{ALL_LINEAR}' trains attention, MLP and the unembedding "
+                        "(lm_head) on Tinker; locally PEFT's 'all-linear' excludes lm_head.")
     if not (lora["train_attn"] or lora["train_mlp"] or lora["train_unembed"]):
         warnings.append("target_modules names no attention/MLP projections; training "
                         "attention and MLP (Tinker's default).")
         lora["train_attn"] = lora["train_mlp"] = True
-    unmapped = targets - ATTN_MODULES - MLP_MODULES - {"lm_head"}
+    unmapped = targets - ATTN_MODULES - MLP_MODULES - {"lm_head", ALL_LINEAR}
     if unmapped:
         warnings.append(f"target_modules {sorted(unmapped)} have no Tinker equivalent and are ignored.")
-    if targets & ATTN_MODULES and targets & ATTN_MODULES != ATTN_MODULES:
+    if not all_linear and targets & ATTN_MODULES and targets & ATTN_MODULES != ATTN_MODULES:
         warnings.append("Tinker adapts all attention projections or none; partial attention "
                         "target_modules are widened to all of them.")
-    if targets & MLP_MODULES and targets & MLP_MODULES != MLP_MODULES:
+    if not all_linear and targets & MLP_MODULES and targets & MLP_MODULES != MLP_MODULES:
         warnings.append("Tinker adapts all MLP projections or none; partial MLP "
                         "target_modules are widened to all of them.")
     if to_save - {"lm_head"}:
@@ -334,6 +356,7 @@ class DatasetStats:
     responses_truncated: int = 0      # rows whose response was cut at max_length
     dropped_rows: int = 0             # prompt_truncation="drop": rows removed for not fitting
     prompt_budget: Optional[Dict[str, Any]] = None   # the same report the local runners store
+    conversations: Optional[Dict[str, Any]] = None   # messages rows: see tinker_conversations
 
 
 @dataclass
@@ -362,6 +385,7 @@ class TinkerPlan:
     free_tier: bool = False                        # ":free" model id: $0, rank <= 64
     rendering: Dict[str, Any] = field(default_factory=dict)   # tokenizer / template / effort
     prompt_budget: Optional[Dict[str, Any]] = None  # truncation report (exact runs only)
+    conversations: Optional[Dict[str, Any]] = None  # messages rows: per-turn mask report
     api_calls: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
@@ -426,6 +450,15 @@ def build_tinker_plan(config: Any, *, settings: Any = None,
         if dataset_stats.skipped_rows:
             warnings.append(f"{dataset_stats.skipped_rows} rows have an empty response (or none left "
                             "after truncation) and are skipped.")
+        conv = dataset_stats.conversations
+        if conv is not None:
+            from .tinker_conversations import format_report as format_conversations, has_notes
+            if has_notes(conv):
+                warnings.append(format_conversations(conv))
+            if getattr(config, "max_prompt_length", None):
+                warnings.append("max_prompt_length is ignored for conversation (messages) rows: "
+                                "they are fitted whole into max_length, never cut inside an "
+                                "assistant turn.")
     else:
         tokens_exact = False
         num_examples = getattr(getattr(config, "dataset", None), "max_samples", None)
@@ -520,6 +553,7 @@ def build_tinker_plan(config: Any, *, settings: Any = None,
         free_tier=free,
         rendering=rendering,
         prompt_budget=dataset_stats.prompt_budget if dataset_stats is not None else None,
+        conversations=dataset_stats.conversations if dataset_stats is not None else None,
         api_calls=api_calls,
         warnings=warnings,
     )
@@ -538,7 +572,14 @@ def rendering_info(config: Any) -> Dict[str, Any]:
         "reasoning_effort": effort,
         "prompt_truncation": getattr(config, "prompt_truncation", None) or "keep_end",
         "max_prompt_length": getattr(config, "max_prompt_length", None),
+        "train_on": train_on_setting(config),   # which assistant turns of messages rows train
     }
+
+
+def train_on_setting(config: Any) -> str:
+    """``remote.train_on`` (messages rows: which assistant turns carry loss)."""
+    from .tinker_conversations import DEFAULT_TRAIN_ON
+    return getattr(getattr(config, "remote", None), "train_on", None) or DEFAULT_TRAIN_ON
 
 
 def _schedule_kind(kind: str, warnings: List[str]) -> str:
@@ -1115,6 +1156,20 @@ def _set_status(job_manager: Any, event_loop: Any, job_id: str, status: str,
     _ws(event_loop, job_id, status, progress, message)
 
 
+def training_run_id(training_client: Any) -> Optional[str]:
+    """The Tinker training run behind a client: its ``model_id`` (the ``<run>`` in
+    ``tinker://<run>/...``). Every checkpoint this job saves lives under it."""
+    value = getattr(training_client, "model_id", None)
+    return str(value) if value else None
+
+
+def run_id_from_path(path: Optional[str]) -> Optional[str]:
+    """``tinker://<run>/...`` -> ``<run>`` (None for anything else)."""
+    if isinstance(path, str) and path.startswith("tinker://"):
+        return path[len("tinker://"):].split("/", 1)[0] or None
+    return None
+
+
 def load_hf_tokenizer(config: Any):
     """The base model's HF tokenizer (Tinker suffix stripped). No Tinker call.
 
@@ -1140,18 +1195,14 @@ def load_formatted_rows(config: Any, uploaded_datasets: Optional[dict], tokenize
     rather than a silent fallback to plain concatenated text.
     """
     from dataset_handlers import DatasetPipeline, formatter_options, get_formatter
-    from dataset_handlers.factory import create_loader_from_config
 
     ds = config.dataset
-    loader = create_loader_from_config(source_config=ds.source, uploaded_datasets=uploaded_datasets,
-                                       hf_token=config.hf_token)
-    additional = []
-    for extra in getattr(ds, "additional_sources", None) or []:
-        extra_loader = create_loader_from_config(source_config=extra, uploaded_datasets=uploaded_datasets,
-                                                 hf_token=config.hf_token)
-        additional.append((extra_loader, getattr(extra, "column_mapping", None),
-                           ds.convert_messages_format))
     fmt = ds.format.format_type
+    if (fmt or "").lower() == "tokenizer" and ds.convert_messages_format:
+        conversations = load_conversation_rows(config, uploaded_datasets, tokenizer)
+        if conversations is not None:
+            return conversations
+    loader, additional = _dataset_loaders(config, uploaded_datasets, ds.convert_messages_format)
     formatter = get_formatter(format_type=fmt, custom_templates=ds.format.custom_templates,
                               tokenizer=tokenizer if fmt == "tokenizer" else None,
                               **formatter_options(ds.format), strict=True)
@@ -1176,6 +1227,87 @@ def load_formatted_rows(config: Any, uploaded_datasets: Optional[dict], tokenize
     return [dict(row) for row in train_dataset]
 
 
+def _dataset_loaders(config: Any, uploaded_datasets: Optional[dict], convert_messages: bool):
+    from dataset_handlers.factory import create_loader_from_config
+
+    ds = config.dataset
+    loader = create_loader_from_config(source_config=ds.source, uploaded_datasets=uploaded_datasets,
+                                       hf_token=config.hf_token)
+    additional = []
+    for extra in getattr(ds, "additional_sources", None) or []:
+        extra_loader = create_loader_from_config(source_config=extra, uploaded_datasets=uploaded_datasets,
+                                                 hf_token=config.hf_token)
+        additional.append((extra_loader, getattr(extra, "column_mapping", None), convert_messages))
+    return loader, additional
+
+
+def _with_system_prompt(messages: List[Dict[str, Any]], text: str, mode: str) -> List[Dict[str, Any]]:
+    """``dataset.system_prompt`` applied to a message list (``fill_empty`` / ``replace_all``)."""
+    msgs = [dict(m) for m in messages]
+    if msgs and msgs[0].get("role") == "system":
+        if mode == "replace_all" or not str(msgs[0].get("content") or "").strip():
+            msgs[0]["content"] = text
+    else:
+        msgs.insert(0, {"role": "system", "content": text})
+    return msgs
+
+
+def load_conversation_rows(config: Any, uploaded_datasets: Optional[dict],
+                           tokenizer: Any) -> Optional[List[Dict[str, Any]]]:
+    """Message-list rows for the Tinker conversation path, or None for flat datasets.
+
+    SFT: rows with a ``messages`` column (OpenAI roles, ``tool_calls``, tool results,
+    ``reasoning_content``) and an optional ``tools`` column. DPO: ``prompt`` as a message list
+    plus ``chosen`` / ``rejected``. Column mappings, additional sources, ``max_samples`` and
+    ``system_prompt`` apply as on the flat path; ``deduplicate`` does not (the plan notes it).
+    Rows are returned unrendered; :func:`prepare_dataset` renders them whole.
+    """
+    from dataset_handlers import DatasetPipeline, RawFormatter
+    from dataset_handlers.messages_converter import has_messages_format
+    from .tinker_conversations import _is_message_list
+
+    ds = config.dataset
+    loader, additional = _dataset_loaders(config, uploaded_datasets, False)
+    probe = DatasetPipeline(loader=loader, formatter=RawFormatter(), column_mapping=ds.column_mapping,
+                            test_size=0.0, max_samples=ds.max_samples, seed=config.seed,
+                            training_mode=config.training_mode, convert_messages_format=False,
+                            additional_loaders=additional or None, tokenizer=tokenizer)
+    try:
+        raw = probe._load_combined()     # loaded and column-mapped, not converted or formatted
+    except Exception as e:
+        # e.g. sources with different schemas; the regular path reports its own error.
+        logger.debug("Conversation probe could not load the dataset (%s); using the flat path", e)
+        return None
+    if not len(raw):
+        return None
+    mode = config.training_mode.lower()
+    columns = set(raw.column_names)
+    if mode == "dpo":
+        if "prompt" not in columns or not _is_message_list(raw[0]["prompt"]):
+            if has_messages_format(raw):
+                raise ProviderError(
+                    "DPO on Tinker can't use `messages` rows: they have no rejected response. "
+                    "Give DPO rows as `prompt` (a message list) plus `chosen` and `rejected` (each "
+                    "a string, an assistant message, or a message list).")
+            return None
+        keep = ("prompt", "chosen", "rejected", "tools")
+        key = "prompt"
+    else:
+        if not has_messages_format(raw):
+            return None
+        keep = ("messages", "tools")
+        key = "messages"
+    if ds.max_samples and len(raw) > ds.max_samples:
+        raw = raw.select(range(ds.max_samples))
+    rows = [{k: row[k] for k in keep if k in columns} for row in raw]
+    if ds.system_prompt:
+        for row in rows:
+            row[key] = _with_system_prompt(row[key], ds.system_prompt, ds.system_prompt_mode)
+    logger.info("Tinker: %d conversation rows (%s); rendering each whole with the chat template",
+                len(rows), key)
+    return rows
+
+
 @dataclass
 class PreparedDataset:
     """Rendered + tokenized training data: what a live run sends, and what a dry run measures."""
@@ -1184,6 +1316,63 @@ class PreparedDataset:
     examples: List[Any]
     stats: DatasetStats
     notes: List[str] = field(default_factory=list)
+    samples: Optional[List[str]] = None   # rendered texts for the parity check (conversation rows)
+
+    def parity_samples(self) -> List[str]:
+        return self.samples if self.samples is not None else _parity_samples(self.rows)
+
+    def check_rows(self, tolerance: Optional[float]) -> None:
+        """Raise ``PromptTruncationError`` when too many rows lose tokens (flat) or turns."""
+        if self.stats.conversations is not None:
+            from .tinker_conversations import check_report
+            check_report(self.stats.conversations, tolerance)
+        else:
+            from src.prompt_budget import check_truncation
+            check_truncation(self.stats.prompt_budget, tolerance)
+
+
+def conversation_renderer(config: Any, tokenizer: Any):
+    """The renderer for messages rows: the model's chat template with the job's options."""
+    from .tinker_conversations import ConversationRenderer, cookbook_layout
+
+    fmt_cfg = config.dataset.format
+    if (fmt_cfg.format_type or "").lower() != "tokenizer":
+        raise ProviderError(
+            "Conversation (messages) rows on Tinker are rendered with the model's own chat "
+            f"template: set dataset.format.format_type='tokenizer' (got '{fmt_cfg.format_type}').")
+    if not getattr(tokenizer, "merlina_chat_encoder", None) and not getattr(tokenizer, "chat_template", None):
+        raise ProviderError(
+            f"Tokenizer '{getattr(tokenizer, 'name_or_path', 'unknown')}' has no chat_template, so "
+            "conversation rows can't be rendered with role and end-of-turn tokens.")
+    effort = getattr(fmt_cfg, "reasoning_effort", None)
+    thinking = getattr(fmt_cfg, "enable_thinking", None)
+    return ConversationRenderer(
+        tokenizer=tokenizer,
+        template_kwargs={"reasoning_effort": effort} if effort is not None else {},
+        enable_thinking=True if thinking is None else bool(thinking),
+        auto_detect_thinking=bool(getattr(fmt_cfg, "auto_detect_thinking", True)),
+        layout=cookbook_layout(hf_model_id(config.base_model)),
+    )
+
+
+def tokenize_conversation_rows(rows: Sequence[Dict[str, Any]], tokenizer: Any, config: Any):
+    """Messages rows -> ``(examples, DatasetStats, samples)`` (see :mod:`.tinker_conversations`)."""
+    from .tinker_conversations import tokenize_conversations
+
+    mode = config.training_mode.lower()
+    examples, report, samples = tokenize_conversations(
+        rows, conversation_renderer(config, tokenizer), mode, int(config.max_length),
+        train_on=train_on_setting(config),
+        prompt_truncation=getattr(config, "prompt_truncation", None))
+    seqs = [s for ex in examples for s in (ex if mode == "dpo" else (ex,))]
+    return examples, DatasetStats(
+        num_examples=len(examples),
+        train_tokens_per_epoch=sum(len(s.weights) for s in seqs),
+        reference_tokens=sum(len(s.tokens) for s in seqs) if mode == "dpo" else 0,
+        truncated_rows=report["rows_cut_to_fit"],
+        dropped_rows=report["rows_dropped_too_long"],
+        conversations=report,
+    ), samples
 
 
 def _template_text(tokenizer: Any) -> str:
@@ -1218,10 +1407,96 @@ def prepare_dataset(config: Any, uploaded_datasets: Optional[dict], *,
             f"The chat template of '{repo}' takes a reasoning_effort and none is set "
             "(dataset.format.reasoning_effort), so rows are rendered at the template's default effort.")
     rows = rows_loader(config, uploaded_datasets, tokenizer)
+    from .tinker_conversations import is_conversation_row
+    if rows and is_conversation_row(rows[0]):
+        examples, stats, samples = tokenize_conversation_rows(rows, tokenizer, config)
+        if getattr(config.dataset, "deduplicate", False):
+            notes.append("dataset.deduplicate is not applied to conversation (messages) rows.")
+        return PreparedDataset(tokenizer=tokenizer, rows=rows, examples=examples, stats=stats,
+                               notes=notes, samples=samples)
     examples, stats = tokenize_rows(rows, tokenizer, config.training_mode, config.max_length,
                                     max_prompt_length=getattr(config, "max_prompt_length", None),
                                     prompt_truncation=getattr(config, "prompt_truncation", None))
     return PreparedDataset(tokenizer=tokenizer, rows=rows, examples=examples, stats=stats, notes=notes)
+
+
+MAX_PREVIEW_ROWS = 50
+
+
+def preview_rendering(config: Any, num_rows: int, uploaded_datasets: Optional[dict] = None, *,
+                      tokenizer_loader: Callable[[Any], Any] = load_hf_tokenizer,
+                      rows_loader: Callable[[Any, Optional[dict], Any], List[Dict[str, Any]]] = load_formatted_rows,
+                      ) -> Dict[str, Any]:
+    """Render the first ``num_rows`` rows exactly as a run would, with trained spans marked.
+
+    Same tokenizer, rendering and truncation as :func:`prepare_dataset`, applied one row at a
+    time. Each sequence comes back as ``segments``: the decoded token runs with
+    ``trained: true/false``, so what carries loss is visible before anything is submitted.
+    Never calls Tinker. Raises :class:`ProviderError` if the tokenizer or data can't be loaded.
+    """
+    from .tinker_conversations import (ConversationError, fit_conversation, is_conversation_row,
+                                       render_row, segments)
+
+    n = max(0, min(int(num_rows), MAX_PREVIEW_ROWS))
+    if n == 0:
+        raise ProviderError("preview_rows must be at least 1.")
+    cfg = config.model_copy(deep=True)
+    cfg.dataset.max_samples = min(n, cfg.dataset.max_samples or n)
+    repo = hf_model_id(cfg.base_model)
+    try:
+        tokenizer = tokenizer_loader(cfg)
+    except Exception as e:
+        raise ProviderError(f"Couldn't load the HuggingFace tokenizer for '{repo}' ({e}).") from e
+    try:
+        rows = list(rows_loader(cfg, uploaded_datasets, tokenizer))[:n]
+    except Exception as e:
+        raise ProviderError(f"Couldn't load or render the dataset: {e}") from e
+    mode = cfg.training_mode.lower()
+    max_length = int(cfg.max_length)
+    truncation = getattr(cfg, "prompt_truncation", None)
+
+    def sequence(label: Optional[str], tokens: Sequence[int], weights: Sequence[float],
+                 status: str) -> Dict[str, Any]:
+        return {"label": label, "status": status, "tokens": len(tokens),
+                "trained_tokens": int(sum(1 for w in weights if w)),
+                "segments": segments(tokenizer, tokens, weights)}
+
+    out: List[Dict[str, Any]] = []
+    conversation = bool(rows) and is_conversation_row(rows[0])
+    renderer = conversation_renderer(cfg, tokenizer) if conversation else None
+    for i, row in enumerate(rows):
+        entry: Dict[str, Any] = {"row": i, "sequences": [], "error": None}
+        if conversation:
+            try:
+                rendered = render_row(renderer, row, mode, train_on_setting(cfg))
+            except ConversationError as e:
+                entry["error"] = str(e)
+                out.append(entry)
+                continue
+            for label, conv in rendered:
+                fitted, status = fit_conversation(conv, max_length, "drop" if mode == "dpo" else truncation)
+                if fitted is None:        # shown whole, nothing trained
+                    entry["sequences"].append(sequence(label, conv.tokens, [0.0] * (len(conv.tokens) - 1),
+                                                       status))
+                else:
+                    entry["sequences"].append(sequence(label, fitted.tokens, fitted.token_weights()[1:],
+                                                       status))
+        else:
+            examples, stats = tokenize_rows([row], tokenizer, mode, max_length,
+                                            max_prompt_length=getattr(cfg, "max_prompt_length", None),
+                                            prompt_truncation=truncation)
+            if not examples:
+                entry["error"] = ("dropped: the prompt doesn't fit" if stats.dropped_rows
+                                  else "skipped: empty response, or none left after truncation")
+            else:
+                status = "cut" if stats.truncated_rows else "ok"
+                seqs = examples[0] if mode == "dpo" else (examples[0],)
+                for label, seq in zip(("chosen", "rejected"), seqs):
+                    entry["sequences"].append(sequence(label, seq.tokens, seq.weights, status))
+        out.append(entry)
+    return {"tokenizer": repo, "row_kind": "conversation" if conversation else "prompt_completion",
+            "train_on": train_on_setting(cfg) if conversation else None,
+            "max_length": max_length, "rows": out}
 
 
 # A fixed probe with digits, whitespace runs, code and non-Latin text: the
@@ -1422,6 +1697,15 @@ def run_training_tinker(
         provider = TinkerProvider(getattr(settings, "tinker_api_key", None), settings=settings)
 
     plan: Optional[TinkerPlan] = None
+    # metrics.tinker: run_id as soon as the training client exists, then the tinker:// paths.
+    tinker_result: Dict[str, Any] = {}
+
+    def metrics() -> Dict[str, Any]:
+        out: Dict[str, Any] = {"tinker_plan": plan.to_dict()}
+        if tinker_result:
+            out["tinker"] = dict(tinker_result)
+        return out
+
     try:
         _set_status(job_manager, event_loop, job_id, "initializing", 0.0, "Planning Tinker run")
         plan = provider.plan(config)       # rejects unsupported modes before any work
@@ -1442,10 +1726,9 @@ def run_training_tinker(
                                        rows_loader=rows_loader)
             plan = provider.plan(config, dataset_stats=prepared.stats)
             plan.warnings.extend(prepared.notes)
-            from src.prompt_budget import PromptTruncationError, check_truncation
+            from src.prompt_budget import PromptTruncationError
             try:
-                check_truncation(prepared.stats.prompt_budget,
-                                 getattr(config, "prompt_truncation_tolerance", None))
+                prepared.check_rows(getattr(config, "prompt_truncation_tolerance", None))
             except PromptTruncationError as e:
                 truncation_problem = str(e)
         except Exception as e:
@@ -1489,6 +1772,9 @@ def run_training_tinker(
             train_mlp=plan.lora["train_mlp"], train_attn=plan.lora["train_attn"],
             train_unembed=plan.lora["train_unembed"],
         ).result())
+        # Recorded first, so even a run that fails from here on can be cleaned up by its id.
+        tinker_result["run_id"] = training_run_id(training_client)
+        job_manager.update_job(job_id, metrics=metrics())
 
         # The ids were made by the HF tokenizer; make sure Tinker's agrees.
         try:
@@ -1501,13 +1787,13 @@ def run_training_tinker(
             logger.warning("Tinker job %s: tokenizer parity not checked: %s", job_id, e)
         else:
             parity = check_tokenizer_parity(prepared.tokenizer, tinker_tokenizer,
-                                            _parity_samples(prepared.rows))
+                                            prepared.parity_samples())
             plan.rendering["tokenizer_parity"] = parity.summary()
             if parity.special_check.startswith("skipped"):
                 plan.warnings.append(
                     f"Tokenizer cross-check: plain text matched, but special-token ids were not "
                     f"compared ({parity.special_check}).")
-        job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict()})
+        job_manager.update_job(job_id, metrics=metrics())
         examples = prepared.examples
 
         def save_wait(future: Any, what: str) -> Any:
@@ -1550,13 +1836,15 @@ def run_training_tinker(
         _set_status(job_manager, event_loop, job_id, "saving", 0.92, "Saving weights on Tinker")
         state = rescued_state if rescued_state is not None else \
             save_wait(training_client.save_state(name=config.output_name), "save_state")
-        result: Dict[str, Any] = {"state_path": getattr(state, "path", None),
-                                  "est_cost_usd_spent": round(cost["spent_usd"], 6)}
+        tinker_result["state_path"] = getattr(state, "path", None)
+        tinker_result["est_cost_usd_spent"] = round(cost["spent_usd"], 6)
         if not stopped:
             sampler = save_wait(training_client.save_weights_for_sampler(name=config.output_name),
                                 "save_weights_for_sampler")
-            result["sampler_weights_path"] = getattr(sampler, "path", None)
-        job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict(), "tinker": result})
+            tinker_result["sampler_weights_path"] = getattr(sampler, "path", None)
+        if not tinker_result.get("run_id"):
+            tinker_result["run_id"] = run_id_from_path(tinker_result.get("state_path"))
+        job_manager.update_job(job_id, metrics=metrics())
         if stop_reason:
             _set_status(job_manager, event_loop, job_id, "stopped", None,
                         "Stopped early; Tinker state saved for resume",
@@ -1572,8 +1860,9 @@ def run_training_tinker(
                      exc_info=not isinstance(e, ProviderError) and not is_billing_error(e))
         try:
             if plan is not None:
-                # Keep the plan the run got to so the user can see the numbers.
-                job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict()})
+                # Keep the plan the run got to so the user can see the numbers (and the
+                # run id, if a training client was created, so its checkpoints can be found).
+                job_manager.update_job(job_id, metrics=metrics())
             _set_status(job_manager, event_loop, job_id, "failed", None, f"Tinker run failed: {message}",
                         error=message)
         except Exception:
