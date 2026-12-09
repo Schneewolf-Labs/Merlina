@@ -1517,7 +1517,8 @@ def run_training_sync(
         formatter = get_formatter(
             format_type=config.dataset.format.format_type,
             custom_templates=config.dataset.format.custom_templates,
-            tokenizer=tokenizer if config.dataset.format.format_type == 'tokenizer' else None
+            tokenizer=tokenizer if config.dataset.format.format_type == 'tokenizer' else None,
+            reasoning_effort=getattr(config.dataset.format, "reasoning_effort", None),
         )
 
         # eval_steps=0 turns evaluation off. The transforms further down assume an eval dataset

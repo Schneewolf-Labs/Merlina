@@ -14,14 +14,14 @@ import json
 import re
 import threading
 from datetime import datetime
-from typing import Literal, Optional, Dict, Any, List
+from typing import Literal, Optional, Dict, Any, List, Union
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from datasets import load_dataset, Dataset
 from transformers import (
@@ -429,6 +429,34 @@ class DatasetFormat(BaseModel):
             "rows. When off, uses the static enable_thinking flag for all rows."
         )
     )
+
+    # Passed to the model's chat template as `reasoning_effort` (format_type
+    # "tokenizer" only). Templates that read it render it into the prompt;
+    # Inkling's, for example, emits a "Thinking effort level: <n>" system
+    # header and defaults to 0.9 when unset. None keeps the template default.
+    reasoning_effort: Optional[Union[float, str]] = Field(
+        None,
+        description=(
+            "Reasoning effort passed to the chat template as `reasoning_effort` "
+            "(format_type='tokenizer' only). A number (Inkling: 0.0-0.99) or a level "
+            "name the template knows (Inkling: none/minimal/low/medium/high/xhigh/max). "
+            "Unset keeps the template's own default. Templates that don't use it ignore it."
+        )
+    )
+
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def _numeric_effort(cls, value):
+        # "0.0" from a form or CLI is a number, not a level name the template would reject.
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            try:
+                return float(text)
+            except ValueError:
+                return text
+        return value
 
 
 class DatasetConfig(BaseModel):
@@ -3452,6 +3480,7 @@ def preview_dataset(config: DatasetConfig, offset: int = 0, limit: int = 10):
             custom_templates=config.format.custom_templates,
             enable_thinking=config.format.enable_thinking,
             auto_detect_thinking=config.format.auto_detect_thinking,
+            reasoning_effort=config.format.reasoning_effort,
         )
 
         # Create pipeline (includes any additional datasets the user added)
@@ -3517,7 +3546,10 @@ def preview_formatted_dataset(config: DatasetConfig, offset: int = 0, limit: int
                 logger.info(f"Using cached tokenizer for preview: {config.model_name}")
                 formatter = get_formatter(
                     format_type='tokenizer',
-                    tokenizer=cached_tokenizer
+                    tokenizer=cached_tokenizer,
+                    enable_thinking=config.format.enable_thinking,
+                    auto_detect_thinking=config.format.auto_detect_thinking,
+                    reasoning_effort=config.format.reasoning_effort,
                 )
             elif config.model_name:
                 # Load it rather than quietly previewing a different format. Silently substituting
@@ -3532,7 +3564,12 @@ def preview_formatted_dataset(config: DatasetConfig, offset: int = 0, limit: int
                         AutoTokenizer.from_pretrained(model_path, trust_remote_code=True), model_path)
                     with _tokenizer_cache_lock:
                         tokenizer_cache[config.model_name] = loaded
-                    formatter = get_formatter(format_type='tokenizer', tokenizer=loaded)
+                    formatter = get_formatter(
+                        format_type='tokenizer', tokenizer=loaded,
+                        enable_thinking=config.format.enable_thinking,
+                        auto_detect_thinking=config.format.auto_detect_thinking,
+                        reasoning_effort=config.format.reasoning_effort,
+                    )
                 except Exception as exc:
                     logger.warning(
                         f"Could not load tokenizer for {config.model_name} ({exc}); "
@@ -3544,6 +3581,7 @@ def preview_formatted_dataset(config: DatasetConfig, offset: int = 0, limit: int
                         custom_templates=config.format.custom_templates,
                         enable_thinking=config.format.enable_thinking,
                         auto_detect_thinking=config.format.auto_detect_thinking,
+                        reasoning_effort=config.format.reasoning_effort,
                     )
             else:
                 # No model to load one from -- the substitution is the only option left, but say
@@ -3558,6 +3596,7 @@ def preview_formatted_dataset(config: DatasetConfig, offset: int = 0, limit: int
                     custom_templates=config.format.custom_templates,
                     enable_thinking=config.format.enable_thinking,
                     auto_detect_thinking=config.format.auto_detect_thinking,
+                    reasoning_effort=config.format.reasoning_effort,
                 )
         else:
             formatter = get_formatter(
@@ -3624,6 +3663,7 @@ def get_dataset_stats(config: DatasetConfig):
             custom_templates=config.format.custom_templates,
             enable_thinking=config.format.enable_thinking,
             auto_detect_thinking=config.format.auto_detect_thinking,
+            reasoning_effort=config.format.reasoning_effort,
         )
 
         pipeline = DatasetPipeline(

@@ -151,6 +151,22 @@ def test_start_training_upload_source():
     print("✓ start_training maps upload source to dataset_id")
 
 
+def test_start_training_reasoning_effort():
+    client = FakeClient(FakeResponse(json_data={"job_id": "job_1", "status": "queued"}))
+    mcp_server.set_client(client)
+    try:
+        run(mcp_server.start_training(output_name="m", dataset_repo_id="org/d",
+                                      dataset_format="tokenizer", reasoning_effort=0.0))
+        run(mcp_server.start_training(output_name="m", dataset_repo_id="org/d"))
+    finally:
+        mcp_server.set_client(None)
+
+    assert client.calls[0]["json"]["dataset"]["format"] == {"format_type": "tokenizer",
+                                                            "reasoning_effort": 0.0}
+    assert "reasoning_effort" not in client.calls[1]["json"]["dataset"]["format"]
+    print("✓ start_training passes reasoning_effort into the dataset format")
+
+
 def test_preview_dataset_body():
     client = FakeClient(FakeResponse(json_data={"status": "success", "samples": []}))
     mcp_server.set_client(client)

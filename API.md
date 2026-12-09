@@ -1620,7 +1620,8 @@ Complete training configuration schema.
     "format": {
       "format_type": "chatml",
       "custom_templates": null,
-      "enable_thinking": true
+      "enable_thinking": true,
+      "reasoning_effort": null
     },
     "model_name": null,
     "column_mapping": null,
@@ -1647,7 +1648,8 @@ Dataset configuration schema.
   "format": {
     "format_type": "chatml",
     "custom_templates": null,
-    "enable_thinking": true
+    "enable_thinking": true,
+    "reasoning_effort": null
   },
   "model_name": null,
   "column_mapping": null,
@@ -1655,6 +1657,11 @@ Dataset configuration schema.
   "max_samples": null
 }
 ```
+
+`format.reasoning_effort` (optional, `format_type: "tokenizer"` only) is passed to the
+model's chat template as `reasoning_effort`: a number (Inkling: 0.0-0.99) or a level name
+the template knows (Inkling: `none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`). Unset
+keeps the template's default; templates that don't read it ignore it.
 
 **Dataset Source Types:**
 

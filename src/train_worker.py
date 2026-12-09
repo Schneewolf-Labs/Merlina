@@ -586,6 +586,7 @@ def run_worker(args):
             format_type=config.dataset.format.format_type,
             custom_templates=config.dataset.format.custom_templates,
             tokenizer=tokenizer if config.dataset.format.format_type == "tokenizer" else None,
+            reasoning_effort=getattr(config.dataset.format, "reasoning_effort", None),
         )
 
         # eval_steps=0 turns evaluation off completely. Hold nothing back in that case —

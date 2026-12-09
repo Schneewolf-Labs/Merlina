@@ -312,10 +312,24 @@ class RawFormatter(DatasetFormatter):
         }
 
 
+class ChatTemplateError(ValueError):
+    """The model's chat template is missing or failed to render a row (strict mode)."""
+
+
 class TokenizerFormatter(DatasetFormatter):
     """
     Format dataset using the tokenizer's chat template from tokenizer_config.json.
     This automatically uses the correct format for the model being trained.
+
+    ``reasoning_effort`` (optional) is passed to the template as a kwarg, for
+    templates that read it (e.g. Inkling's ``Thinking effort level`` header).
+    ``None`` leaves the template's own default.
+
+    ``strict=True`` turns every silent fallback into a :class:`ChatTemplateError`:
+    a tokenizer without a chat template, a template that raises, or a template
+    whose full conversation doesn't start with its own prompt rendering. Paths
+    that can't eyeball the result (hosted training) use it, so a row is never
+    trained as plain concatenated text without role or end-of-turn tokens.
 
     Supports per-row `enable_thinking` selection (auto_detect_thinking=True):
     rows that carry reasoning (reasoning column or embedded <think>...</think>)
@@ -326,7 +340,8 @@ class TokenizerFormatter(DatasetFormatter):
     """
 
     def __init__(self, tokenizer: Any, enable_thinking: bool = True,
-                 auto_detect_thinking: bool = True):
+                 auto_detect_thinking: bool = True, reasoning_effort: Any = None,
+                 strict: bool = False):
         """
         Initialize tokenizer-based formatter.
 
@@ -337,14 +352,30 @@ class TokenizerFormatter(DatasetFormatter):
                 reasoning and auto-detect is on, we pass False explicitly).
             auto_detect_thinking: Detect reasoning presence per row and override
                 enable_thinking accordingly (recommended).
+            reasoning_effort: Passed to the chat template as ``reasoning_effort``
+                when not None (float or a level name, as the template expects).
+            strict: Raise ChatTemplateError instead of falling back to plain
+                concatenation when the template is missing or fails.
         """
         self.tokenizer = tokenizer
         self.enable_thinking = enable_thinking
         self.auto_detect_thinking = auto_detect_thinking
+        self.reasoning_effort = reasoning_effort
+        self.strict = strict
+        self.template_kwargs: Dict[str, Any] = {}
+        if reasoning_effort is not None:
+            self.template_kwargs["reasoning_effort"] = reasoning_effort
 
         # Check if tokenizer has chat template
         # merlina_chat_encoder: a code-backed apply_chat_template (src/model_families.py)
         if not getattr(tokenizer, 'merlina_chat_encoder', None) and getattr(tokenizer, 'chat_template', None) is None:
+            if strict:
+                raise ChatTemplateError(
+                    f"Tokenizer '{getattr(tokenizer, 'name_or_path', 'unknown')}' has no chat_template, "
+                    "so format_type='tokenizer' can't render rows with role and end-of-turn tokens. "
+                    "Use a tokenizer that ships a chat template, or choose format_type='raw' with "
+                    "pre-rendered text."
+                )
             logger.warning(
                 "Tokenizer does not have a chat_template. "
                 "Falling back to simple concatenation format."
@@ -372,6 +403,25 @@ class TokenizerFormatter(DatasetFormatter):
             if '<think>' in v and '</think>' in v:
                 return True
         return False
+
+    def _render(self, messages: list, add_generation_prompt: bool, enable_thinking: bool) -> str:
+        return self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=enable_thinking,
+            **self.template_kwargs,
+        )
+
+    def _response_suffix(self, messages: list, formatted_prompt: str, enable_thinking: bool) -> str:
+        """The full conversation minus its prompt rendering: the response text the model trains on."""
+        full = self._render(messages, False, enable_thinking)
+        if self.strict and not full.startswith(formatted_prompt):
+            raise ChatTemplateError(
+                "the rendered conversation does not start with the rendered prompt, so the "
+                "response can't be split off it cleanly"
+            )
+        return full[len(formatted_prompt):]
 
     def format(self, row: dict) -> dict:
         """
@@ -422,13 +472,10 @@ class TokenizerFormatter(DatasetFormatter):
         # Format prompt using chat template (without assistant message)
         # We use add_generation_prompt=True to add the assistant prefix
         try:
-            formatted_prompt = self.tokenizer.apply_chat_template(
-                messages_prompt,
-                tokenize=False,
-                add_generation_prompt=True,
-                enable_thinking=row_enable_thinking,
-            )
+            formatted_prompt = self._render(messages_prompt, True, row_enable_thinking)
         except Exception as e:
+            if self.strict:
+                raise ChatTemplateError(f"Chat template failed to render the prompt: {e}") from e
             logger.warning(f"Failed to apply chat template: {e}. Using fallback.")
             system_prefix = f"{system}\n\n" if system.strip() else ""
             formatted_prompt = f"{system_prefix}{prompt}\n"
@@ -440,29 +487,21 @@ class TokenizerFormatter(DatasetFormatter):
         # Get the full conversation with chosen response to extract the suffix format
         messages_chosen = messages_prompt + [{"role": "assistant", "content": chosen}]
         try:
-            full_chosen = self.tokenizer.apply_chat_template(
-                messages_chosen,
-                tokenize=False,
-                add_generation_prompt=False,
-                enable_thinking=row_enable_thinking,
-            )
             # Extract just the response part (everything after the prompt)
-            formatted_chosen = full_chosen[len(formatted_prompt):]
+            formatted_chosen = self._response_suffix(messages_chosen, formatted_prompt, row_enable_thinking)
         except Exception as e:
+            if self.strict:
+                raise ChatTemplateError(f"Chat template failed to render the chosen response: {e}") from e
             logger.warning(f"Failed to format chosen response: {e}")
             formatted_chosen = chosen
 
         # Same for rejected
         messages_rejected = messages_prompt + [{"role": "assistant", "content": rejected}]
         try:
-            full_rejected = self.tokenizer.apply_chat_template(
-                messages_rejected,
-                tokenize=False,
-                add_generation_prompt=False,
-                enable_thinking=row_enable_thinking,
-            )
-            formatted_rejected = full_rejected[len(formatted_prompt):]
+            formatted_rejected = self._response_suffix(messages_rejected, formatted_prompt, row_enable_thinking)
         except Exception as e:
+            if self.strict:
+                raise ChatTemplateError(f"Chat template failed to render the rejected response: {e}") from e
             logger.warning(f"Failed to format rejected response: {e}")
             formatted_rejected = rejected
 
@@ -478,7 +517,8 @@ class TokenizerFormatter(DatasetFormatter):
             "format_type": "tokenizer",
             "description": "Uses the tokenizer's chat_template from tokenizer_config.json",
             "has_chat_template": self.has_chat_template,
-            "tokenizer_name": getattr(self.tokenizer, 'name_or_path', 'unknown')
+            "tokenizer_name": getattr(self.tokenizer, 'name_or_path', 'unknown'),
+            "reasoning_effort": self.reasoning_effort,
         }
 
 
@@ -565,6 +605,8 @@ def get_formatter(
     tokenizer: Optional[Any] = None,
     enable_thinking: Optional[bool] = None,
     auto_detect_thinking: bool = True,
+    reasoning_effort: Any = None,
+    strict: bool = False,
 ) -> DatasetFormatter:
     """
     Factory function to get the appropriate formatter.
@@ -584,6 +626,12 @@ def get_formatter(
                              (reasoning column or embedded <think>...</think>). Prevents
                              training on the empty-<think></think> wrapper for
                              non-reasoning rows. Default True.
+        reasoning_effort: For 'tokenizer' format - passed to the chat template as
+                         ``reasoning_effort`` (templates that don't use it ignore it).
+                         None keeps the template's default.
+        strict: For 'tokenizer' format - raise ChatTemplateError instead of silently
+               falling back to plain concatenation when the chat template is
+               missing or fails to render a row.
 
     Returns:
         DatasetFormatter instance
@@ -619,6 +667,8 @@ def get_formatter(
             tokenizer=tokenizer,
             enable_thinking=static_thinking,
             auto_detect_thinking=auto_detect_thinking,
+            reasoning_effort=reasoning_effort,
+            strict=strict,
         )
 
     elif format_type == 'custom':
