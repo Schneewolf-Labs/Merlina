@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Tinker: multi-turn and tool-calling rows.** With `format_type: "tokenizer"`, `messages`
+  rows (system/user/assistant/tool, assistant `tool_calls`, optional `tools` schemas and
+  `reasoning_content`) are no longer flattened on Tinker. Each conversation is rendered once
+  with the chat template and loss goes on the assistant turns (`remote.train_on`:
+  `"all_assistant"` default, or `"last_assistant"`). Turn spans come from prefix renders that
+  must be exact token prefixes; rows where they aren't are errors, never guesses. For Inkling,
+  rows match tinker-cookbook's `tml_v0` token for token (tested). DPO accepts a message-list
+  `prompt` with string/message `chosen`/`rejected`. Rows that don't fit `max_length` are
+  dropped (a trained turn is never cut) and count against `prompt_truncation_tolerance`.
+- **Tinker: run id and plan preview.** Jobs record the Tinker training run id in
+  `metrics.tinker.run_id`. `POST /remote/plan?preview_rows=N` (1-50) returns the first N rows
+  rendered, split into trained / untrained segments with token counts; it never calls Tinker.
+- **Tinker: `"all-linear"` in `target_modules`** now means attention + MLP + unembedding
+  (Tinker's meaning); the plan shows `train_unembed` and why.
 - **`dataset.format.reasoning_effort`.** Passed to the model's chat template as
   `reasoning_effort` (format `"tokenizer"`), e.g. Inkling's thinking-effort header. Unset
   keeps the template's default.

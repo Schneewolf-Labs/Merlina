@@ -255,8 +255,9 @@ TINKER_MAX_COST_USD=25      # default spend cap per live run (required unless th
   the listed variants in the plan. Tinker validates the exact id when the
   training client is created.
 - **Live run:** set `TINKER_LIVE_ENABLED=true`. Weights stay in Tinker; the
-  job records `tinker://` paths for the saved state (resumable) and the
-  sampler weights in `metrics.tinker`. Get them out with
+  job records the Tinker run id (`metrics.tinker.run_id`) and the
+  `tinker://` paths for the saved state and the sampler weights in
+  `metrics.tinker` (Merlina can't resume from the state yet). Get them out with
   `merlina tinker export` (below).
 - **Exporting and freeing Tinker storage:** Tinker bills for storing
   checkpoints (USD 0.10 per GB-month as of 2026-12, about 5.5 GiB per
