@@ -14,6 +14,13 @@ on:
       - 'tests/frontend/**'
       - '.github/workflows/frontend-tests.yml'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   unit-tests:
     name: Frontend Unit Tests
@@ -52,7 +59,8 @@ jobs:
 
   integration-tests:
     name: Frontend Integration Tests
-    runs-on: ubuntu-latest
+    # Pinned: Playwright Chromium install fails on ubuntu-latest (26.04).
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
@@ -60,16 +68,15 @@ jobs:
       uses: actions/checkout@v4
 
     - name: Set up Python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
+        python-version: '3.12'
         cache: 'pip'
 
     - name: Install Python dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install fastapi uvicorn pydantic pydantic-settings python-multipart requests
-        pip install datasets
+        pip install fastapi uvicorn pydantic pydantic-settings python-multipart requests datasets s3fs
 
     - name: Set up Node.js
       uses: actions/setup-node@v4
@@ -108,13 +115,8 @@ jobs:
       run: |
         echo "## Frontend Test Results" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
-        if [ "${{ needs.unit-tests.result }}" = "success" ]; then
-          echo "- ✅ Unit tests passed" >> $GITHUB_STEP_SUMMARY
-        else
-          echo "- ❌ Unit tests failed" >> $GITHUB_STEP_SUMMARY
-        fi
-        if [ "${{ needs.integration-tests.result }}" = "success" ]; then
-          echo "- ✅ Integration tests passed" >> $GITHUB_STEP_SUMMARY
-        else
-          echo "- ❌ Integration tests failed" >> $GITHUB_STEP_SUMMARY
+        echo "- Unit tests: \`${{ needs.unit-tests.result }}\`" >> $GITHUB_STEP_SUMMARY
+        echo "- Integration tests: \`${{ needs.integration-tests.result }}\`" >> $GITHUB_STEP_SUMMARY
+        if [ "${{ needs.unit-tests.result }}" != "success" ] || [ "${{ needs.integration-tests.result }}" != "success" ]; then
+          exit 1
         fi
