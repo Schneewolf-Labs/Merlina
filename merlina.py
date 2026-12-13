@@ -506,6 +506,14 @@ class DatasetConfig(BaseModel):
         description="Automatically detect and convert messages format to standard format"
     )
 
+    # Per-turn loss masking for multi-turn / tool-calling SFT (`messages` rows with format_type='tokenizer')
+    train_on: Literal["all_assistant", "last_assistant"] = Field(
+        "all_assistant",
+        description="For SFT `messages` (multi-turn / tool-call) rows with format_type='tokenizer', "
+                    "which assistant turns carry loss: every one ('all_assistant') or only the last "
+                    "('last_assistant'). System, user and tool turns and tool schemas never do."
+    )
+
     # Deduplication
     deduplicate: bool = Field(False, description="Remove duplicate samples before training")
     dedupe_strategy: str = Field(

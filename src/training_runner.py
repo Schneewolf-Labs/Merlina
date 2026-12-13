@@ -1527,36 +1527,51 @@ def run_training_sync(
             **formatter_options(config.dataset.format),
         )
 
-        # eval_steps=0 turns evaluation off. The transforms further down assume an eval dataset
-        # exists, so this path keeps the split and simply withholds it from the trainer rather
-        # than threading None through all of them. train_worker (the path the job queue uses)
-        # skips the split entirely and trains on the full dataset.
+        # eval_steps=0 turns evaluation off.
         evals_disabled = not config.eval_steps
         if evals_disabled:
             logger.info("eval_steps=0 — evaluation disabled")
 
-        # Create pipeline and prepare dataset
-        pipeline = DatasetPipeline(
-            loader=loader,
-            formatter=formatter,
-            column_mapping=config.dataset.column_mapping,
-            test_size=config.dataset.test_size,
-            max_samples=config.dataset.max_samples,
-            seed=config.seed,
-            shuffle=config.shuffle_dataset,
-            training_mode=config.training_mode,
-            convert_messages_format=config.dataset.convert_messages_format,
-            additional_loaders=additional_loaders if additional_loaders else None,
-            deduplicate=config.dataset.deduplicate,
-            dedupe_strategy=config.dataset.dedupe_strategy,
-            system_prompt=config.dataset.system_prompt,
-            system_prompt_mode=config.dataset.system_prompt_mode,
-            eval_loader=eval_loader,
-            eval_column_mapping=eval_column_mapping,
-            eval_convert_messages_format=config.dataset.convert_messages_format,
-        )
+        training_mode = config.training_mode.lower()
+        already_tokenized = False
 
-        train_dataset, eval_dataset = pipeline.prepare()
+        if training_mode == "sft":
+            from src.conversation_sft import prepare_local_sft_datasets
+            train_dataset, eval_dataset, already_tokenized = prepare_local_sft_datasets(
+                config=config,
+                tokenizer=tokenizer,
+                loader=loader,
+                additional_loaders=additional_loaders if additional_loaders else None,
+                eval_loader=eval_loader,
+                eval_column_mapping=eval_column_mapping,
+                formatter=formatter,
+                evals_disabled=evals_disabled,
+                job_manager=job_manager,
+                job_id=job_id,
+            )
+        else:
+            # Create pipeline and prepare dataset
+            pipeline = DatasetPipeline(
+                loader=loader,
+                formatter=formatter,
+                column_mapping=config.dataset.column_mapping,
+                test_size=config.dataset.test_size,
+                max_samples=config.dataset.max_samples,
+                seed=config.seed,
+                shuffle=config.shuffle_dataset,
+                training_mode=config.training_mode,
+                convert_messages_format=config.dataset.convert_messages_format,
+                tokenizer=tokenizer,
+                additional_loaders=additional_loaders if additional_loaders else None,
+                deduplicate=config.dataset.deduplicate,
+                dedupe_strategy=config.dataset.dedupe_strategy,
+                system_prompt=config.dataset.system_prompt,
+                system_prompt_mode=config.dataset.system_prompt_mode,
+                eval_loader=eval_loader,
+                eval_column_mapping=eval_column_mapping,
+                eval_convert_messages_format=config.dataset.convert_messages_format,
+            )
+            train_dataset, eval_dataset = pipeline.prepare()
 
         # Setup training arguments
         job_manager.update_job(job_id, status="training", progress=0.3)
@@ -1573,7 +1588,6 @@ def run_training_sync(
         output_dir = f"./results/{job_id}"
 
         # Choose training mode and tokenize dataset accordingly
-        training_mode = config.training_mode.lower()
         logger.info(f"Using training mode: {training_mode}")
 
         # Preference-based methods that all use tokenize_preference
@@ -1583,26 +1597,28 @@ def run_training_sync(
             logger.info("Configuring SFT (Supervised Fine-Tuning)")
             loss_fn = SFTLoss()
 
-            # Tokenize: concatenate prompt+chosen, mask prompt tokens in labels
-            train_dataset, eval_dataset, _budget_reports = budget_splits(
-                train_dataset, eval_dataset, tokenizer, config, training_mode)
-            record_reports(job_manager, job_id, _budget_reports)
-            train_dataset = train_dataset.map(
-                lambda x: tokenize_sft_row(
-                    x, tokenizer, max_length=config.max_length,
-                    max_prompt_length=config.max_prompt_length,
-                    prompt_truncation=config.prompt_truncation,
-                ),
-                remove_columns=train_dataset.column_names,
-            )
-            eval_dataset = eval_dataset.map(
-                lambda x: tokenize_sft_row(
-                    x, tokenizer, max_length=config.max_length,
-                    max_prompt_length=config.max_prompt_length,
-                    prompt_truncation=config.prompt_truncation,
-                ),
-                remove_columns=eval_dataset.column_names,
-            )
+            if not already_tokenized:
+                # Tokenize: concatenate prompt+chosen, mask prompt tokens in labels
+                train_dataset, eval_dataset, _budget_reports = budget_splits(
+                    train_dataset, eval_dataset, tokenizer, config, training_mode)
+                record_reports(job_manager, job_id, _budget_reports)
+                train_dataset = train_dataset.map(
+                    lambda x: tokenize_sft_row(
+                        x, tokenizer, max_length=config.max_length,
+                        max_prompt_length=config.max_prompt_length,
+                        prompt_truncation=config.prompt_truncation,
+                    ),
+                    remove_columns=train_dataset.column_names,
+                )
+                if eval_dataset is not None:
+                    eval_dataset = eval_dataset.map(
+                        lambda x: tokenize_sft_row(
+                            x, tokenizer, max_length=config.max_length,
+                            max_prompt_length=config.max_prompt_length,
+                            prompt_truncation=config.prompt_truncation,
+                        ),
+                        remove_columns=eval_dataset.column_names,
+                    )
         elif training_mode == "kto":
             logger.info("Configuring KTO (Kahneman-Tversky Optimization)")
             loss_fn = KTOLoss(beta=config.beta)
