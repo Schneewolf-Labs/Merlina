@@ -5,14 +5,25 @@ This file is automatically discovered by pytest and provides
 shared fixtures and configuration for all test modules.
 """
 
-import sys
+import atexit
 import os
+import shutil
+import sys
+import tempfile
 from pathlib import Path
 import pytest
 from unittest.mock import Mock, MagicMock
 
 # Add parent directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+# Keep tests hermetic on configured servers: ignore any repo-root .env and
+# point the default DATABASE_PATH at a throwaway directory before config or
+# merlina are imported. Tests that pass _env_file=... explicitly still work.
+os.environ["MERLINA_ENV_FILE"] = ""
+_TEST_DB_DIR = tempfile.mkdtemp(prefix="merlina-pytest-")
+os.environ["DATABASE_PATH"] = str(Path(_TEST_DB_DIR) / "jobs.db")
+atexit.register(shutil.rmtree, _TEST_DB_DIR, True)
 
 # ============================================================================
 # Mock GPU-dependent imports for CI environments without GPUs

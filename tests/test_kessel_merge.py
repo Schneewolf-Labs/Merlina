@@ -74,6 +74,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import merlina  # noqa: E402
 from src import kessel_merge  # noqa: E402
+from src.job_manager import JobManager  # noqa: E402
+from src.remote.sessions import InferenceSessionStore  # noqa: E402
 
 RECIPE = {
     "models": [{"model": "org/ft1"}, {"model": "org/ft2"}],
@@ -83,7 +85,20 @@ RECIPE = {
 
 
 @pytest.fixture
-def client():
+def isolated_db(tmp_path, monkeypatch):
+    """Give each test its own SQLite DB so merge tests never touch data/jobs.db."""
+    db_path = str(tmp_path / "jobs.db")
+    jm = JobManager(db_path=db_path)
+    monkeypatch.setattr(merlina, "job_manager", jm)
+    monkeypatch.setattr(merlina.settings, "database_path", db_path)
+    monkeypatch.setattr(merlina, "_inference_sessions", InferenceSessionStore(db_path))
+    monkeypatch.setattr(merlina.job_queue, "job_manager", jm)
+    monkeypatch.setattr(merlina.remote_job_queue, "job_manager", jm)
+    return jm
+
+
+@pytest.fixture
+def client(isolated_db):
     with TestClient(merlina.app) as test_client:
         yield test_client
 
