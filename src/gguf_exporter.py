@@ -26,7 +26,7 @@ import threading
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional
+from typing import Any, Callable, Iterable, List, Optional
 
 from .llama_cpp_resolver import LlamaCppResolution, resolve_llama_cpp
 
