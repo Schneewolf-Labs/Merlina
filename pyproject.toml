@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Magical LLM fine-tuning with a delightful web interface - ORPO, DPO, SimPO, CPO, IPO, KTO, SFT, VLM and diffusion training"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     { name = "Schneewolf Labs" },
 ]
@@ -29,7 +29,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -60,11 +59,13 @@ dependencies = [
     # Utilities
     "wandb>=0.15.0",
     "huggingface-hub>=0.19.0",
+    "requests>=2.31.0",
     "sentencepiece>=0.1.99",
     "protobuf>=3.20.0",
     "scipy>=1.10.0",
     "einops>=0.7.0",
     "Pillow>=10.0.0",
+    "qrcode>=7.4.2",
     "ninja>=1.11.0",
     "packaging>=23.0",
     "pynvml>=11.5.0",

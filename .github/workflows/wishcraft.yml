@@ -5,13 +5,16 @@ on:
     branches: [main, 'feat/m3-*']
 permissions:
   contents: read
+concurrency:
+  group: wishcraft-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   contracts:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       matrix:
-        python-version: ['3.10', '3.12']
+        python-version: ['3.11', '3.12']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

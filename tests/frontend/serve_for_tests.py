@@ -10,9 +10,20 @@ Usage:
     python tests/frontend/serve_for_tests.py
 """
 
+import atexit
+import os
+import shutil
 import sys
+import tempfile
 from unittest.mock import MagicMock, Mock
 from pathlib import Path
+
+# Keep the test server isolated from any repo-root .env and live jobs.db
+os.environ.setdefault("MERLINA_ENV_FILE", "")
+if "DATABASE_PATH" not in os.environ:
+    _TEST_DB_DIR = tempfile.mkdtemp(prefix="merlina-frontend-test-")
+    os.environ["DATABASE_PATH"] = str(Path(_TEST_DB_DIR) / "jobs.db")
+    atexit.register(shutil.rmtree, _TEST_DB_DIR, True)
 
 # ── Mock ML dependencies before any imports ──────────────────────────────────
 
