@@ -302,16 +302,21 @@ def _blocking_pair():
 
     The task records every job it runs and blocks until the event is set, so a
     single-worker queue can be pinned while other jobs pile up behind it.
+    ``task.started`` is set once the callback itself has entered (strictly
+    after the worker flips the job's DB status to ``initializing``).
     """
     release = threading.Event()
+    started = threading.Event()
     executed = []
     lock = threading.Lock()
 
     def task(job_id, config):
         with lock:
             executed.append(job_id)
+        started.set()
         release.wait(timeout=10)
 
+    task.started = started
     return release, task, executed
 
 
@@ -485,6 +490,7 @@ def test_cancel_running_job_sets_stop_flag():
     job_manager.create_job("runner", {})
     queue.submit("runner", {}, task, JobPriority.NORMAL)
     assert wait_for_job_start(queue), "job never started"
+    assert task.started.wait(timeout=5.0), "job callback never entered"
     assert job_manager.get_job("runner").status == "initializing"
 
     assert queue.cancel("runner") is True
