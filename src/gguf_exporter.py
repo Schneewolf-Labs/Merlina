@@ -496,6 +496,39 @@ def export_gguf_artifacts(
 # ---------------------------------------------------------------------------
 
 
+def _verify_merged_embeddings(merged: Any) -> None:
+    """Catch accidental weight tying on an untied base after ``merge_and_unload()``.
+
+    When a base checkpoint has ``tie_word_embeddings=False`` (e.g. Mistral-Nemo /
+    A-series), ``embed_tokens`` and ``lm_head`` must remain distinct matrices after
+    merging an adapter that touched ``modules_to_save``. If they end up byte-identical
+    (for instance because weight tying was accidentally forced), fail before saving
+    so a corrupted checkpoint never reaches disk or the Hub.
+    """
+    cfg = getattr(merged, "config", None)
+    if getattr(cfg, "tie_word_embeddings", True) is not False:
+        return
+    get_in = getattr(merged, "get_input_embeddings", None)
+    get_out = getattr(merged, "get_output_embeddings", None)
+    if not (callable(get_in) and callable(get_out)):
+        return
+    in_emb = get_in()
+    out_emb = get_out()
+    in_w = getattr(in_emb, "weight", None)
+    out_w = getattr(out_emb, "weight", None)
+    if in_w is None or out_w is None:
+        return
+    import torch  # type: ignore
+    if not (isinstance(in_w, torch.Tensor) and isinstance(out_w, torch.Tensor)):
+        return
+    if in_w.shape == out_w.shape and torch.equal(in_w.detach(), out_w.detach()):
+        raise RuntimeError(
+            "Post-merge sanity check failed: base config has tie_word_embeddings=False, "
+            "but input embeddings and lm_head weights are byte-identical after merge_and_unload(). "
+            "Refusing to save a corrupted checkpoint."
+        )
+
+
 def _merge_with_peft(base_model: str, adapter_dir: Path, output_dir: Path, model_type: str) -> None:
     """Load the base in bf16 on CPU, merge the adapter with PEFT and save."""
     import torch  # type: ignore
@@ -518,6 +551,8 @@ def _merge_with_peft(base_model: str, adapter_dir: Path, output_dir: Path, model
         str(adapter_dir),
         device_map="cpu",
     ).merge_and_unload()
+
+    _verify_merged_embeddings(merged)
 
     merged.save_pretrained(str(output_dir))
 

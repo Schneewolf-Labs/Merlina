@@ -1884,9 +1884,11 @@ def run_training_tinker(
     plan: Optional[TinkerPlan] = None
     # metrics.tinker: run_id as soon as the training client exists, then the tinker:// paths.
     tinker_result: Dict[str, Any] = {}
+    from src.provenance import collect_provenance
+    run_provenance = collect_provenance(extra={"runner": "tinker"})
 
     def metrics() -> Dict[str, Any]:
-        out: Dict[str, Any] = {"tinker_plan": plan.to_dict()}
+        out: Dict[str, Any] = {"tinker_plan": plan.to_dict(), "provenance": run_provenance}
         if tinker_result:
             out["tinker"] = dict(tinker_result)
         return out
@@ -1927,7 +1929,7 @@ def run_training_tinker(
         if not live:
             if truncation_problem:
                 plan.warnings.append(f"A live run would be refused: {truncation_problem}")
-            job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict()})
+            job_manager.update_job(job_id, metrics=metrics())
             _set_status(job_manager, event_loop, job_id, "stopped", 0.0,
                         "Tinker dry run complete (live runs disabled)",
                         error="Dry run only: Tinker live runs are disabled, so no API calls were "
@@ -1935,7 +1937,7 @@ def run_training_tinker(
                               "TINKER_LIVE_ENABLED=true to run for real.")
             return
 
-        job_manager.update_job(job_id, metrics={"tinker_plan": plan.to_dict()},
+        job_manager.update_job(job_id, metrics=metrics(),
                                total_steps=plan.total_steps)
         if truncation_problem:
             raise ProviderError(truncation_problem + " Nothing was sent to Tinker.")
