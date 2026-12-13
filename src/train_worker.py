@@ -449,9 +449,14 @@ def run_worker(args):
 
     # Only rank 0 updates the DB and progress file
     job_manager = None
+    run_provenance = None
     if is_main and args.db_path:
         job_manager = JobManager(db_path=args.db_path)
         job_manager.update_job(args.job_id, status="initializing", progress=0.0)
+        from src.provenance import collect_provenance, record_job_provenance
+        run_provenance = record_job_provenance(
+            job_manager, args.job_id, collect_provenance(extra={"runner": "local_worker"})
+        )
 
     # Load uploaded datasets from temp directory (if any)
     uploaded_datasets = {}
@@ -869,6 +874,9 @@ def run_worker(args):
             trainer.save_model(final_output_dir)
             if is_main and is_store_ref(config.base_model):
                 restore_adapter_base_ref(final_output_dir, config.base_model)
+            if is_main and run_provenance is not None:
+                from src.provenance import write_provenance
+                write_provenance(final_output_dir, run_provenance)
 
             final_step = trainer.global_step
             final_max_steps = trainer.max_steps

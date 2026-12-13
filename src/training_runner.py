@@ -1294,6 +1294,11 @@ def run_training_sync(
         # Update job status
         job_manager.update_job(job_id, status="initializing", progress=0.0)
 
+        from src.provenance import collect_provenance, record_job_provenance, write_provenance
+        run_provenance = record_job_provenance(
+            job_manager, job_id, collect_provenance(extra={"runner": "local_sync"})
+        )
+
         memory_guard.install()
 
         # Send WebSocket update
@@ -1847,6 +1852,7 @@ def run_training_sync(
         final_output_dir = f"./models/{config.output_name}"
         trainer.save_model(final_output_dir)
         restore_adapter_base_ref(final_output_dir, config.base_model if is_store_ref(config.base_model) else None)
+        write_provenance(final_output_dir, run_provenance)
 
         # For VLMs, save the processor (image processor, preprocessor_config.json, etc.)
         # and generation config from the base model so the output directory has
