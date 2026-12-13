@@ -545,6 +545,27 @@ async def start_training(
 
 # All tools exposed by the server, in a single registry so build_server() and
 # the tests share one source of truth.
+async def list_remote_gpu_offers(provider: str = "runpod") -> str:
+    """
+    List rentable GPU offers and pricing from a remote compute provider (e.g.
+    `runpod`). Requires the provider's API key on the Merlina server.
+    """
+    return _dump(await _request("GET", "/remote/offers", params={"provider": provider}))
+
+
+async def plan_remote_training(config: dict, preview_rows: int = 0) -> str:
+    """
+    Dry-run plan for a remote training config (RunPod or Tinker) via
+    `POST /remote/plan`. Never provisions instances or calls the Tinker API.
+
+    For `remote.provider == "tinker"`, set `preview_rows` (1..50) to render
+    the first N dataset rows with the model's tokenizer and inspect trained vs
+    masked token spans before spending money.
+    """
+    params = {"preview_rows": preview_rows} if preview_rows else None
+    return _dump(await _request("POST", "/remote/plan", params=params, json_body=config))
+
+
 TOOLS = [
     health_check,
     get_version,
@@ -562,6 +583,8 @@ TOOLS = [
     upload_image_dataset,
     preview_dataset,
     validate_training_config,
+    list_remote_gpu_offers,
+    plan_remote_training,
     start_training,
 ]
 
