@@ -26,9 +26,17 @@ import json, os, sys
 sys.path.insert(0, os.getcwd())
 import src.remote.worker_entry, src.remote.serve_worker
 import src.remote.s3_artifacts, src.remote.artifact_capabilities, config
-root = os.getcwd()
-mods = sorted(os.path.relpath(m.__file__, root) for m in list(sys.modules.values())
-              if getattr(m, "__file__", None) and os.path.abspath(m.__file__).startswith(root + os.sep))
+root = os.path.abspath(os.getcwd())
+def _is_repo_module(path):
+    ap = os.path.abspath(path)
+    if not ap.startswith(root + os.sep):
+        return False
+    parts = os.path.relpath(ap, root).split(os.sep)
+    if parts[0] in (".venv", "venv", ".test-venv"):
+        return False
+    return "site-packages" not in parts and "dist-packages" not in parts
+mods = sorted(os.path.relpath(os.path.abspath(m.__file__), root) for m in list(sys.modules.values())
+              if getattr(m, "__file__", None) and _is_repo_module(m.__file__))
 heavy = [m for m in ("torch", "transformers", "peft", "datasets", "grimoire", "vllm") if m in sys.modules]
 print(json.dumps({"modules": mods, "heavy": heavy}))
 """

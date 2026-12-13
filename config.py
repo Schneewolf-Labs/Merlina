@@ -261,7 +261,8 @@ class Settings(BaseSettings):
     llama_cpp_bin_dir: Optional[Path] = None   # Directory of built binaries
 
     class Config:
-        env_file = ".env"
+        # Set MERLINA_ENV_FILE="" (e.g. in tests) to ignore a repo-root .env
+        env_file = os.environ.get("MERLINA_ENV_FILE", ".env") or None
         env_file_encoding = "utf-8"
         case_sensitive = False
         extra = "ignore"  # Ignore unknown environment variables
