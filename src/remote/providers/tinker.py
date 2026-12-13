@@ -577,9 +577,15 @@ def rendering_info(config: Any) -> Dict[str, Any]:
 
 
 def train_on_setting(config: Any) -> str:
-    """``remote.train_on`` (messages rows: which assistant turns carry loss)."""
+    """Resolve ``train_on`` for Tinker (``remote.train_on`` if set, else ``dataset.train_on``)."""
     from .tinker_conversations import DEFAULT_TRAIN_ON
-    return getattr(getattr(config, "remote", None), "train_on", None) or DEFAULT_TRAIN_ON
+    remote = getattr(config, "remote", None)
+    remote_fields = getattr(remote, "model_fields_set", None) or set()
+    remote_val = getattr(remote, "train_on", None)
+    if remote_val and ("train_on" in remote_fields or remote_val != DEFAULT_TRAIN_ON):
+        return str(remote_val)
+    ds_val = getattr(getattr(config, "dataset", None), "train_on", None)
+    return str(ds_val) if ds_val else (str(remote_val) if remote_val else DEFAULT_TRAIN_ON)
 
 
 def _schedule_kind(kind: str, warnings: List[str]) -> str:
