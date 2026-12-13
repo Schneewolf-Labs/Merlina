@@ -347,6 +347,42 @@ def test_build_server_registers_all_tools():
     print(f"✓ build_server registers all {len(expected)} tools")
 
 
+def test_list_remote_gpu_offers_get():
+    client = FakeClient(FakeResponse(json_data={"provider": "runpod", "offers": []}))
+    mcp_server.set_client(client)
+    try:
+        out = run(mcp_server.list_remote_gpu_offers(provider="runpod"))
+    finally:
+        mcp_server.set_client(None)
+
+    assert client.calls[0]["method"] == "GET"
+    assert client.calls[0]["path"] == "/remote/offers"
+    assert client.calls[0]["params"] == {"provider": "runpod"}
+    assert json.loads(out)["provider"] == "runpod"
+    print("✓ list_remote_gpu_offers hits GET /remote/offers")
+
+
+def test_plan_remote_training_posts_config_and_optional_preview_rows():
+    client = FakeClient(FakeResponse(json_data={"provider": "tinker", "total_steps": 4}))
+    mcp_server.set_client(client)
+    cfg = {"base_model": "Qwen/Qwen3.5-9B", "remote": {"enabled": True, "provider": "tinker"}}
+    try:
+        out_plain = run(mcp_server.plan_remote_training(cfg))
+        out_prev = run(mcp_server.plan_remote_training(cfg, preview_rows=3))
+    finally:
+        mcp_server.set_client(None)
+
+    assert client.calls[0]["method"] == "POST"
+    assert client.calls[0]["path"] == "/remote/plan"
+    assert client.calls[0]["params"] is None
+    assert client.calls[0]["json"] == cfg
+    assert json.loads(out_plain)["provider"] == "tinker"
+
+    assert client.calls[1]["params"] == {"preview_rows": 3}
+    assert json.loads(out_prev)["total_steps"] == 4
+    print("✓ plan_remote_training hits POST /remote/plan with preview_rows")
+
+
 def main():
     tests = [
         test_list_jobs_issues_get,
@@ -363,6 +399,8 @@ def main():
         test_http_error_is_returned_not_raised,
         test_connection_error_is_friendly,
         test_build_server_registers_all_tools,
+        test_list_remote_gpu_offers_get,
+        test_plan_remote_training_posts_config_and_optional_preview_rows,
     ]
     print("=" * 60)
     print("Testing Merlina MCP server")

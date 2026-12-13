@@ -584,6 +584,13 @@ class RemoteComputeConfig(BaseModel):
                     "it, and stops (state saved) if the running estimate would pass it. Live "
                     "Tinker runs with no cap at all are refused."
     )
+    checkpoint_ttl_seconds: Optional[int] = Field(
+        None, ge=60,
+        description="Tinker only: optional TTL in seconds for saved training-state and sampler "
+                    "checkpoints (overrides TINKER_CHECKPOINT_TTL_SECONDS). Useful for smoke and "
+                    "ablation runs so temporary checkpoints expire automatically instead of "
+                    "accruing storage charges."
+    )
     train_on: Literal["all_assistant", "last_assistant"] = Field(
         "all_assistant",
         description="Tinker only: for `messages` (multi-turn / tool-call) rows, which assistant "

@@ -54,30 +54,39 @@ mock_transformers.AutoProcessor = mock_AutoProcessor
 mock_transformers.AutoTokenizer = mock_AutoTokenizer
 sys.modules.setdefault('transformers', mock_transformers)
 
-# Mock other heavy dependencies
+# Mock GPU/ML dependencies when run standalone without conftest.py
 for module in [
     'peft', 'accelerate', 'accelerate.utils', 'bitsandbytes', 'wandb',
-    'psutil', 'pynvml', 'huggingface_hub',
+    'psutil', 'pynvml',
     'grimoire', 'grimoire.losses', 'grimoire.data',
     'grimoire.trainer', 'grimoire.callbacks', 'grimoire.config',
-    'flash_attn', 'datasets',
-    'fastapi', 'fastapi.websockets',
+    'flash_attn',
 ]:
     sys.modules.setdefault(module, MagicMock())
 
-# Mock dataset_handlers and src submodules to avoid cascading imports
-sys.modules.setdefault('dataset_handlers', MagicMock())
-
-# Mock src submodules that have heavy deps (fastapi, etc.) so src/__init__.py can import
-for src_module in [
+# Temporarily mock project/web/hub modules ONLY for importing _save_processor
+# and _save_generation_config so later test modules in the same pytest session
+# still import the real dataset_handlers / src.* / fastapi / datasets /
+# huggingface_hub packages.
+_TEMP_MOCKS = [
+    'huggingface_hub',
+    'datasets',
+    'fastapi', 'fastapi.websockets',
+    'dataset_handlers',
     'src.websocket_manager', 'src.job_manager', 'src.preflight_checks',
     'src.utils', 'src.constants', 'src.exceptions', 'src.model_card',
     'src.job_queue',
-]:
-    sys.modules.setdefault(src_module, MagicMock())
+]
+_INSERTED_MOCKS = [m for m in _TEMP_MOCKS if m not in sys.modules]
+for _m in _INSERTED_MOCKS:
+    sys.modules[_m] = MagicMock()
 
 # Now import the functions under test
-from src.training_runner import _save_processor, _save_generation_config, AutoProcessor
+try:
+    from src.training_runner import _save_processor, _save_generation_config, AutoProcessor
+finally:
+    for _m in _INSERTED_MOCKS:
+        sys.modules.pop(_m, None)
 
 
 # ---------------------------------------------------------------------------

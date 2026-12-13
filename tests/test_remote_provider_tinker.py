@@ -412,12 +412,18 @@ class FakeTrainingClient:
                 return _Future([None] + [-0.5] * (len(model_input.tokens) - 1))
         return _Future(Ref())
 
-    def save_state(self, name):
-        self.log.append(("save_state", name))
+    def save_state(self, name, ttl_seconds=None):
+        entry = ("save_state", name) if ttl_seconds is None else ("save_state", name, ttl_seconds)
+        self.log.append(entry)
         return _Future(SimpleNamespace(path=f"tinker://run/weights/{name}"))
 
-    def save_weights_for_sampler(self, name):
-        self.log.append(("save_weights_for_sampler", name))
+    def save_weights_for_sampler(self, name, ttl_seconds=None):
+        entry = (
+            ("save_weights_for_sampler", name)
+            if ttl_seconds is None
+            else ("save_weights_for_sampler", name, ttl_seconds)
+        )
+        self.log.append(entry)
         return _Future(SimpleNamespace(path=f"tinker://run/sampler_weights/{name}"))
 
 
@@ -888,3 +894,46 @@ class TestSetupWatchdog:
     def test_errors_inside_the_watchdog_propagate(self):
         with pytest.raises(ValueError, match="boom"):
             tk._within(1, "x", lambda: (_ for _ in ()).throw(ValueError("boom")))
+
+
+class TestCheckpointTTL:
+    def test_resolve_ttl_job_overrides_server(self):
+        srv = SimpleNamespace(tinker_checkpoint_ttl_seconds=3600)
+        cfg_default = make_config()
+        assert tk.resolve_checkpoint_ttl_seconds(cfg_default, srv) == (3600, "server")
+
+        cfg_job = make_config(
+            remote={"enabled": True, "provider": "tinker", "checkpoint_ttl_seconds": 900}
+        )
+        assert tk.resolve_checkpoint_ttl_seconds(cfg_job, srv) == (900, "job")
+
+        srv_none = SimpleNamespace(tinker_checkpoint_ttl_seconds=None)
+        assert tk.resolve_checkpoint_ttl_seconds(cfg_default, srv_none) == (None, None)
+
+    def test_live_run_forwards_ttl_seconds_to_both_saves(self, monkeypatch):
+        log = []
+        monkeypatch.setitem(sys.modules, "tinker", make_fake_sdk(log))
+        jobs = FakeJobs()
+        cfg = make_config(
+            remote={
+                "enabled": True,
+                "provider": "tinker",
+                "max_cost_usd": 100.0,
+                "checkpoint_ttl_seconds": 1800,
+            }
+        )
+        tk.run_training_tinker(
+            "job-ttl",
+            cfg,
+            jobs,
+            settings=live_settings(live=True, cap=100.0),
+            rows_loader=lambda c, u, t: ROWS,
+            tokenizer_loader=lambda c: CharTokenizer(),
+        )
+        assert jobs.last("status") == "completed", jobs.updates
+        assert ("save_state", "tinker-test", 1800) in log
+        assert ("save_weights_for_sampler", "tinker-test", 1800) in log
+        final_metrics = jobs.last("metrics")
+        assert final_metrics["tinker"]["checkpoint_ttl_seconds"] == 1800
+        assert final_metrics["tinker_plan"]["checkpoint_ttl_seconds"] == 1800
+        assert final_metrics["tinker_plan"]["checkpoint_ttl_source"] == "job"

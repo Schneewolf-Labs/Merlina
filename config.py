@@ -210,6 +210,10 @@ class Settings(BaseSettings):
     # rate-limited account can leave these futures pending forever; past this
     # the job fails instead of hanging.
     tinker_step_timeout_seconds: float = 1800
+    # Optional default TTL (seconds) for Tinker checkpoints saved via save_state /
+    # save_weights_for_sampler. A job's remote.checkpoint_ttl_seconds overrides it.
+    # Unset keeps checkpoints indefinitely (billed at Tinker storage rates).
+    tinker_checkpoint_ttl_seconds: Optional[int] = None
 
     # ==========================================
     # System Configuration

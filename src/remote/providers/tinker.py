@@ -207,6 +207,23 @@ def resolve_cost_cap(config: Any, settings: Any = None) -> Tuple[Optional[float]
     return None, None
 
 
+def resolve_checkpoint_ttl_seconds(
+    config: Any, settings: Any = None
+) -> Tuple[Optional[int], Optional[str]]:
+    """Effective checkpoint TTL in seconds: ``remote.checkpoint_ttl_seconds``, else server default."""
+    remote = getattr(config, "remote", None)
+    job_ttl = getattr(remote, "checkpoint_ttl_seconds", None) if remote is not None else None
+    if job_ttl is not None:
+        return int(job_ttl), "job"
+    if settings is None:
+        from config import settings as app_settings
+        settings = app_settings
+    server_ttl = getattr(settings, "tinker_checkpoint_ttl_seconds", None)
+    if server_ttl is not None:
+        return int(server_ttl), "server"
+    return None, None
+
+
 # Plans and running totals are rounded to 6 decimals; don't trip on that.
 _COST_EPSILON = 1e-6
 
@@ -382,6 +399,8 @@ class TinkerPlan:
     cost_cap_usd: Optional[float] = None           # effective cap (job, else server default)
     cost_cap_source: Optional[str] = None          # "job" | "server" | None
     cost_check: Optional[str] = None               # why a live run would be refused, or None
+    checkpoint_ttl_seconds: Optional[int] = None   # effective checkpoint TTL, or None (no expiry)
+    checkpoint_ttl_source: Optional[str] = None    # "job" | "server" | None
     free_tier: bool = False                        # ":free" model id: $0, rank <= 64
     rendering: Dict[str, Any] = field(default_factory=dict)   # tokenizer / template / effort
     prompt_budget: Optional[Dict[str, Any]] = None  # truncation report (exact runs only)
@@ -530,6 +549,7 @@ def build_tinker_plan(config: Any, *, settings: Any = None,
                   f"save_weights_for_sampler({config.output_name!r})"]
 
     cap, cap_source = resolve_cost_cap(config, settings)
+    ttl, ttl_source = resolve_checkpoint_ttl_seconds(config, settings)
     plan = TinkerPlan(
         provider="tinker",
         live_enabled=live_enabled(settings),
@@ -550,6 +570,8 @@ def build_tinker_plan(config: Any, *, settings: Any = None,
         est_cost_usd_upper=est_upper,
         cost_cap_usd=cap,
         cost_cap_source=cap_source,
+        checkpoint_ttl_seconds=ttl,
+        checkpoint_ttl_source=ttl_source,
         free_tier=free,
         rendering=rendering,
         prompt_budget=dataset_stats.prompt_budget if dataset_stats is not None else None,
@@ -1999,6 +2021,10 @@ def run_training_tinker(
             reference_client = save_wait(training_client.save_weights_and_get_sampling_client(
                 name=f"{config.output_name}-reference"), "save_weights_and_get_sampling_client")
 
+        save_kwargs: Dict[str, Any] = {"name": config.output_name}
+        if plan.checkpoint_ttl_seconds is not None:
+            save_kwargs["ttl_seconds"] = int(plan.checkpoint_ttl_seconds)
+
         _set_status(job_manager, event_loop, job_id, "training", 0.1, "Training on Tinker")
         stopped = False
         stop_reason: Optional[str] = None
@@ -2016,7 +2042,7 @@ def run_training_tinker(
             _set_status(job_manager, event_loop, job_id, "saving", None,
                         "Tinker stopped answering; trying to save state")
             try:
-                rescued_state = _result(training_client.save_state(name=config.output_name),
+                rescued_state = _result(training_client.save_state(**save_kwargs),
                                         RESCUE_SAVE_TIMEOUT_SECONDS, "save_state (after the hang)",
                                         "The training state was not saved.")
             except Exception as save_error:
@@ -2029,11 +2055,13 @@ def run_training_tinker(
 
         _set_status(job_manager, event_loop, job_id, "saving", 0.92, "Saving weights on Tinker")
         state = rescued_state if rescued_state is not None else \
-            save_wait(training_client.save_state(name=config.output_name), "save_state")
+            save_wait(training_client.save_state(**save_kwargs), "save_state")
         tinker_result["state_path"] = getattr(state, "path", None)
         tinker_result["est_cost_usd_spent"] = round(cost["spent_usd"], 6)
+        if plan.checkpoint_ttl_seconds is not None:
+            tinker_result["checkpoint_ttl_seconds"] = int(plan.checkpoint_ttl_seconds)
         if not stopped:
-            sampler = save_wait(training_client.save_weights_for_sampler(name=config.output_name),
+            sampler = save_wait(training_client.save_weights_for_sampler(**save_kwargs),
                                 "save_weights_for_sampler")
             tinker_result["sampler_weights_path"] = getattr(sampler, "path", None)
         if not tinker_result.get("run_id"):
