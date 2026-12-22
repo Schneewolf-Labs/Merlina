@@ -189,15 +189,69 @@ def has_chat_encoder(tokenizer: Any) -> bool:
     return bool(getattr(tokenizer, "merlina_chat_encoder", None))
 
 
+def _has_native_chat_encoder(tokenizer: Any) -> bool:
+    """True when a HuggingFace tokenizer subclass overrides ``apply_chat_template``
+    in Python instead of shipping a Jinja ``chat_template`` string (e.g. Qwen4)."""
+    try:
+        from transformers import PreTrainedTokenizerBase
+    except ImportError:
+        return False
+    if not isinstance(PreTrainedTokenizerBase, type):
+        return False
+    if not isinstance(tokenizer, PreTrainedTokenizerBase):
+        return False
+    base_apply = getattr(PreTrainedTokenizerBase, "apply_chat_template", None)
+    tok_apply = getattr(type(tokenizer), "apply_chat_template", None)
+    if base_apply is None or tok_apply is None:
+        return False
+    return tok_apply is not base_apply
+
+
+def build_model_load_kwargs(
+    *,
+    attn_implementation: str,
+    device_map: Any,
+    torch_dtype: Any,
+    bnb_config: Any = None,
+) -> dict[str, Any]:
+    """Build ``from_pretrained`` kwargs without clobbering native quantization.
+
+    In transformers >= 5.x, passing ``quantization_config=None`` explicitly
+    overrides a checkpoint's own ``config.json`` ``quantization_config`` (such
+    as ``FineGrainedFP8Config``). Only pass ``quantization_config`` when a
+    bitsandbytes config was actually requested, and pass ``dtype`` otherwise.
+    """
+    kwargs: dict[str, Any] = {
+        "attn_implementation": attn_implementation,
+        "device_map": device_map,
+        "trust_remote_code": True,
+    }
+    if bnb_config is not None:
+        kwargs["quantization_config"] = bnb_config
+    else:
+        kwargs["dtype"] = torch_dtype
+    return kwargs
+
+
 def attach_chat_encoder(tokenizer: Any, model_path: Optional[str] = None,
                         model_type: Optional[str] = None) -> Any:
-    """Give a DeepSeek-V4 tokenizer without a chat template the reference encoder. Returns it.
+    """Recognize or attach a code-backed chat encoder on tokenizers without a Jinja template.
 
-    Swaps the instance onto a subclass rather than wrapping it, so `isinstance` checks in the
-    trainer still see a PreTrainedTokenizer.
+    - For DeepSeek-V4 without a ``chat_template``, swaps the instance onto a subclass
+      backed by the vendored reference encoder (so ``isinstance`` checks still see a
+      ``PreTrainedTokenizer``).
+    - For other model families whose tokenizer subclass overrides ``apply_chat_template``
+      in Python (e.g. Qwen4), marks ``tokenizer.merlina_chat_encoder`` so formatters,
+      conversation SFT, and save-time template guards recognize it without overwriting
+      ``tokenizer.chat_template``.
     """
     model_type = model_type or (model_type_of(model_path) if model_path else None)
-    if model_type != DEEPSEEK_V4 or getattr(tokenizer, "chat_template", None) or has_chat_encoder(tokenizer):
+    if getattr(tokenizer, "chat_template", None) or has_chat_encoder(tokenizer):
+        return tokenizer
+    if model_type != DEEPSEEK_V4:
+        if _has_native_chat_encoder(tokenizer):
+            tokenizer.merlina_chat_encoder = model_type or type(tokenizer).__name__
+            logger.info("%s: recognized native code-backed apply_chat_template", tokenizer.merlina_chat_encoder)
         return tokenizer
     base = type(tokenizer)
     if base not in _SUBCLASSES:

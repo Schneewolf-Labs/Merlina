@@ -73,7 +73,12 @@ from src.memory_guard import reclaim_cuda_cache
 from src.websocket_manager import websocket_manager
 from src.preflight_checks import is_local_model_path
 from src.model_refs import is_store_ref, resolve_model_ref, restore_adapter_base_ref
-from src.model_families import attach_chat_encoder, resolve_target_modules
+from src.model_families import (
+    attach_chat_encoder,
+    build_model_load_kwargs,
+    has_chat_encoder,
+    resolve_target_modules,
+)
 from src.checkpoint_policy import (
     resolve_save_steps,
     epoch_end_saves,
@@ -1443,11 +1448,12 @@ def run_training_sync(
 
         model = auto_model_cls.from_pretrained(
             model_path,
-            quantization_config=bnb_config,
-            attn_implementation=attn_implementation,
-            dtype=torch_dtype if not bnb_config else None,
-            device_map=device_map,
-            trust_remote_code=True,
+            **build_model_load_kwargs(
+                attn_implementation=attn_implementation,
+                device_map=device_map,
+                torch_dtype=torch_dtype,
+                bnb_config=bnb_config,
+            ),
         )
 
         # Note: prepare_model_for_kbit_training is handled by GrimoireTrainer
@@ -1853,8 +1859,8 @@ def run_training_sync(
         # model carries it for inference.
         format_type = config.dataset.format.format_type
         has_existing_template = (
-            hasattr(tokenizer, 'chat_template')
-            and tokenizer.chat_template is not None
+            (hasattr(tokenizer, 'chat_template') and tokenizer.chat_template is not None)
+            or has_chat_encoder(tokenizer)
         )
         if not has_existing_template and format_type != 'tokenizer':
             chat_template = get_chat_template_for_format(format_type)
