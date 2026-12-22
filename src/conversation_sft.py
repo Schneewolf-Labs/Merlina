@@ -77,7 +77,7 @@ def apply_system_prompt_to_messages(
 def build_conversation_renderer(config: Any, tokenizer: Any) -> ConversationRenderer:
     """Build a :class:`ConversationRenderer` from ``config.dataset.format``."""
     fmt_cfg = config.dataset.format
-    if not getattr(tokenizer, "chat_template", None):
+    if not getattr(tokenizer, "merlina_chat_encoder", None) and not getattr(tokenizer, "chat_template", None):
         raise ValueError(
             f"Tokenizer '{getattr(tokenizer, 'name_or_path', 'unknown')}' has no chat_template, "
             "so conversation (messages) rows cannot be rendered with format_type='tokenizer'."

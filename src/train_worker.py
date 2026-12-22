@@ -63,7 +63,12 @@ from dataset_handlers.factory import create_loader_from_config
 
 from src.job_manager import JobManager
 from src.model_refs import is_store_ref, resolve_model_ref, restore_adapter_base_ref
-from src.model_families import attach_chat_encoder, resolve_target_modules
+from src.model_families import (
+    attach_chat_encoder,
+    build_model_load_kwargs,
+    has_chat_encoder,
+    resolve_target_modules,
+)
 from src.trainer_metrics import extract_extra_metrics, finite_or_none
 from src.model_card import generate_wandb_run_name
 from src.utils import build_grimoire_config, fix_vlm_state_dict_on_disk
@@ -545,11 +550,12 @@ def run_worker(args):
 
         model = auto_model_cls.from_pretrained(
             model_path,
-            quantization_config=bnb_config,
-            attn_implementation=attn_implementation,
-            torch_dtype=torch_dtype if not bnb_config else None,
-            device_map=device_map,
-            trust_remote_code=True,
+            **build_model_load_kwargs(
+                attn_implementation=attn_implementation,
+                device_map=device_map,
+                torch_dtype=torch_dtype,
+                bnb_config=bnb_config,
+            ),
         )
 
         # LoRA setup
@@ -901,7 +907,10 @@ def run_worker(args):
 
             # Embed chat template if needed
             format_type = config.dataset.format.format_type
-            has_template = hasattr(tokenizer, "chat_template") and tokenizer.chat_template is not None
+            has_template = (
+                (hasattr(tokenizer, "chat_template") and tokenizer.chat_template is not None)
+                or has_chat_encoder(tokenizer)
+            )
             if not has_template and format_type != "tokenizer":
                 chat_template = get_chat_template_for_format(format_type)
                 if chat_template:
