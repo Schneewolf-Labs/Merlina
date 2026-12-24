@@ -7,8 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-24
+
 ### Added
 
+- **Local multi-turn and tool-calling SFT with per-turn assistant loss masking.** Brings parity
+  with the Tinker conversation path to local Grimoire SFT runs (`training_mode: "sft"`,
+  `format_type: "tokenizer"`). OpenAI `messages` datasets (multi-turn dialogues, `tool_calls`,
+  tool results, `reasoning_content`) are rendered once with the model's chat template and
+  prefix-validated per assistant turn, masking `labels` with `-100` on every non-trained token.
+  Adds shared `dataset.train_on` (`"all_assistant"` | `"last_assistant"`) for both local and
+  Tinker runs while keeping `remote.train_on` backwards-compatible, records
+  `job.metrics["conversations"]`, and closes parity gaps in `train_worker.py` (`eval_source`,
+  `system_prompt`, `system_prompt_mode`, `tokenizer`) (#187).
+- **Run provenance tracking.** Captures Merlina version + git commit/dirty flag, Grimoire
+  version + editable commit/dirty flag, Python version, and key ML library versions in
+  `job.metrics["provenance"]` across `local_sync`, `local_worker`, and `tinker` runs, and
+  writes `<output_dir>/merlina_provenance.json` when local training saves an adapter or model
+  (#186).
+- **Tinker checkpoint TTL and MCP remote planning tools.** Adds optional
+  `remote.checkpoint_ttl_seconds` (`>= 60`) and `TINKER_CHECKPOINT_TTL_SECONDS` so temporary
+  Tinker checkpoints auto-expire instead of accruing storage charges, and exposes
+  `list_remote_gpu_offers` (`GET /remote/offers`) and `plan_remote_training`
+  (`POST /remote/plan`, with render/mask preview support) on the MCP server (#188).
 - **Tinker: multi-turn and tool-calling rows.** With `format_type: "tokenizer"`, `messages`
   rows (system/user/assistant/tool, assistant `tool_calls`, optional `tools` schemas and
   `reasoning_content`) are no longer flattened on Tinker. Each conversation is rendered once
@@ -52,8 +73,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sha256, and only then deletes all of the run's checkpoints on Tinker. Private models never
   go to shared tiers or the Hub. `ls` lists stored checkpoints by run.
 
+### Changed
+
+- **Python `>=3.11` requirement and hardened CI.** Drops EOL Python 3.10, updates CI matrices
+  to Python 3.11/3.12 with `actions/setup-python@v5`, makes `ruff check . --select=E9,F63,F7,F82`
+  a hard CI gate, adds a wheel build + clean-venv smoke test job on PRs, and runs previously
+  skipped chat-template/config-image tests in CI (#185).
+
 ### Fixed
 
+- **Preserve checkpoint-native `quantization_config` (e.g. FP8) on `transformers >= 5.x`.**
+  Explicitly passing `quantization_config=None` to `from_pretrained` overrides a checkpoint's
+  own `config.json` quantization config (such as `FineGrainedFP8Config`). Both `training_runner.py`
+  and `train_worker.py` now route kwargs through `build_model_load_kwargs()` so
+  `quantization_config` is only passed when bitsandbytes is requested (#190).
+- **Recognize native Python-backed `apply_chat_template` tokenizers.** Tokenizers such as
+  `Qwen4Tokenizer` override `apply_chat_template` in Python while leaving
+  `tokenizer.chat_template = None`. `attach_chat_encoder()` now detects these subclasses via
+  `merlina_chat_encoder`, `build_conversation_renderer()` accepts them, and adapter saving no
+  longer overwrites them with a fallback Jinja template (#190).
+- **Post-merge untied-embedding guard.** `_verify_merged_embeddings()` checks after
+  `PeftModel.merge_and_unload()` and before `save_pretrained()` that models with
+  `tie_word_embeddings=False` do not end up with byte-identical `embed_tokens.weight` and
+  `lm_head.weight`, raising `RuntimeError` instead of silently saving a corrupted merge (#186).
+- **Test isolation and concurrency fixes.** Isolates pytest from live `data/jobs.db`, repo
+  `.env` (via `MERLINA_ENV_FILE=""`), and in-repo `.venv`s (#176, #184), restores temporary
+  `sys.modules` mocks in `test_vlm_processor_saving.py` (#188), and fixes a thread-scheduling
+  race in `test_cancel_running_job_sets_stop_flag` (#189).
 - **Tinker: flat datasets with Tinker's own tokenizer.** For `thinkingmachines/*` models,
   plan previews and dry/live runs on flat (`prompt`/`chosen`/`rejected`) datasets failed with
   "cannot pickle '...H200kBaseChatTokenizer' object": rows were formatted inside a
