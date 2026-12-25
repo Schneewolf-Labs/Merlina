@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-25
+
+### Added
+
+- **Multi-GPU FSDP full fine-tuning (local and remote RunPod).** Adds
+  `multi_gpu_strategy="fsdp"` (plus `fsdp_transformer_layer_cls`) across `TrainingConfig`, the
+  frontend config builder / GPU selector, `training_runner.py` (`accelerate launch` with
+  `FULL_SHARD`, `TRANSFORMER_BASED_WRAP`, `FULL_STATE_DICT`, `sync_module_states`,
+  `cpu_ram_efficient_loading`, `use_orig_params`), and the remote planner/worker
+  (`src/remote/plan.py`, `sizing.py`, `orchestrator.py`, `worker_entry.py`). Remote multi-GPU
+  full-FT runs now auto-select FSDP, size container disk for full-weight checkpoints, skip the
+  LoRA CPU merge stage when `use_lora=False`, and support direct HuggingFace Hub upload from
+  the worker (#192).
+- **Selective module freezing (`freeze_modules`) and `.safetensors` weight overlays (`weight_overlay`).**
+  Forwards `freeze_modules` to `grimoire-rl>=2.3.0` and adds `apply_weight_overlay()` in
+  `src/utils.py` to patch named tensors from a `.safetensors` file onto the base model prior to
+  freezing/FSDP wrapping (meta-device safe on non-zero FSDP ranks), with upfront validation and
+  remote artifact staging/restoring (#192).
+
+### Changed
+
+- **Require `grimoire-rl>=2.3.0`.** Picks up Grimoire's FSDP prepare-before-optimizer lifecycle,
+  collective `save_model()` with `bfloat16`/`float16` dtype preservation, `freeze_modules`,
+  Adafactor config wiring, and BF16 zero-row / unrouted-MoE NaN fixes.
+
+### Fixed
+
+- **FSDP distributed `save_model()` deadlock and CPU-RAM-efficient loading (`src/train_worker.py`).**
+  Moves `trainer.save_model()` outside `if is_main:` so all ranks join the collective barrier
+  and FSDP state-dict gather; initializes `accelerate.PartialState()` before model loading and
+  builds a zero-RAM `meta`-device skeleton on non-zero FSDP ranks (`_build_fsdp_meta_skeleton`)
+  so only rank 0 loads full weights into CPU RAM before `sync_module_states` broadcasts them;
+  and sets `USE_HUB_KERNELS=0` under FSDP to prevent post-wrap layer mutation in `model.train()` (#192).
+- **Remote worker container runtime dependencies (`Dockerfile`).** Installs `gcc` and
+  `libc6-dev` in Stage 2 so Triton JIT can compile its CUDA driver shim at runtime, and upgrades
+  `brotli>=1.1.0` over the base conda image's `1.0.9` (which broke `httpx2`'s `BrotliDecoder`
+  on HuggingFace Hub downloads) (#192).
+
 ## [3.1.0] - 2026-12-24
 
 ### Added
