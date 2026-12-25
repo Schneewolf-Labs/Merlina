@@ -22,8 +22,9 @@ transformers>=5.20.1
 flash-linear-attention>=0.5.0
 accelerate>=0.24.0
 # Grimoire RL training engine. Published as `grimoire-rl` on PyPI; import
-# name stays `grimoire`. 2.1.0 adds LoRA on native FP8/FP4 checkpoints (DeepSeek-V4).
-grimoire-rl>=2.1.3
+# name stays `grimoire`. 2.3.0 adds FSDP lifecycle support, freeze_modules,
+# Adafactor BF16 stability fixes, and bf16 FSDP checkpoint saving.
+grimoire-rl>=2.3.0
 # Kessel merge engine: merges LoRA adapters into natively quantized (block-FP8/FP4)
 # checkpoints such as DeepSeek-V4, where merge_and_unload would requantize the delta
 # away (src/quantized_merge.py). Not on PyPI yet.
