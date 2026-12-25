@@ -966,13 +966,35 @@ class TrainingConfig(BaseModel):
         None,
         description="List of GPU indices to use for training (e.g., [0] or [0, 1]). If None, uses all available GPUs or CUDA_VISIBLE_DEVICES"
     )
-    multi_gpu_strategy: Literal["auto", "ddp", "single"] = Field(
+    multi_gpu_strategy: Literal["auto", "ddp", "fsdp", "single"] = Field(
         "auto",
         description=(
             "Multi-GPU strategy: "
             "'auto' (DDP when >1 GPU, single-process otherwise), "
             "'ddp' (force Distributed Data Parallel via accelerate launch), "
+            "'fsdp' (Fully Sharded Data Parallel via accelerate launch — recommended for multi-GPU full fine-tuning), "
             "'single' (single-process with device_map=auto, for model parallelism)"
+        )
+    )
+    fsdp_transformer_layer_cls: Optional[str] = Field(
+        None,
+        description=(
+            "Optional transformer decoder layer class name for FSDP wrapping "
+            "(auto-detected from model._no_split_modules if omitted)"
+        )
+    )
+    freeze_modules: Optional[list[str]] = Field(
+        None,
+        description=(
+            "Optional list of parameter-name patterns (substrings or globs) to freeze before training "
+            "(e.g., ['vision_tower', 'embed_tokens', 'lm_head'])"
+        )
+    )
+    weight_overlay: Optional[str] = Field(
+        None,
+        description=(
+            "Optional path to a .safetensors weight overlay file applied to the base model "
+            "before freezing and training"
         )
     )
 
@@ -2063,7 +2085,10 @@ def _make_training_callback(event_loop):
         use_subprocess = strategy != "single" and num_gpus >= 1
 
         if use_subprocess:
-            mode = "DDP" if num_gpus > 1 else "single-GPU subprocess"
+            if num_gpus > 1:
+                mode = "FSDP" if strategy == "fsdp" else "DDP"
+            else:
+                mode = "single-GPU subprocess"
             logger.info(
                 f"Using {mode} training with {num_gpus} GPU(s) "
                 f"(strategy={strategy})"

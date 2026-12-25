@@ -26,6 +26,7 @@ _GRIMOIRE_OPT_IN_FEATURES: dict[str, Any] = {
     "use_liger": False,
     "neftune_alpha": None,
     "eval_on_start": False,
+    "freeze_modules": None,
 }
 
 
@@ -405,3 +406,87 @@ def _graft_missing_keys(model_dir, missing_keys, base_model_name):
         shutil.rmtree(cache_dir, ignore_errors=True)
 
     return grafted
+
+
+def apply_weight_overlay(model: torch.nn.Module, overlay_path: str) -> int:
+    """Apply named tensor overrides from a ``.safetensors`` file to ``model``.
+
+    Used to patch selected weights (for example, an unquantized or recalibrated
+    head/layer overlay) onto a base checkpoint before freezing or FSDP wrapping.
+    Parameters residing on the ``meta`` device (non-rank-0 ranks under FSDP
+    ``cpu_ram_efficient_loading``) are skipped cleanly so rank 0 broadcasts the
+    patched weights during ``sync_module_states``.
+    """
+    from safetensors.torch import load_file
+
+    if not os.path.isfile(overlay_path):
+        raise FileNotFoundError(f"Weight overlay file not found: {overlay_path}")
+
+    overlay = load_file(overlay_path, device="cpu")
+    params = dict(model.named_parameters())
+    buffers = dict(model.named_buffers())
+
+    applied = 0
+    skipped_meta = 0
+    unmatched = []
+    with torch.no_grad():
+        for key, tensor in overlay.items():
+            target = params.get(key)
+            if target is None:
+                target = buffers.get(key)
+            if target is None:
+                unmatched.append(key)
+                continue
+            if tuple(target.shape) != tuple(tensor.shape):
+                raise ValueError(
+                    f"Weight overlay shape mismatch for '{key}': "
+                    f"overlay has {tuple(tensor.shape)}, model has {tuple(target.shape)}"
+                )
+            if target.device.type == "meta":
+                skipped_meta += 1
+                continue
+            target.data.copy_(tensor.to(device=target.device, dtype=target.dtype))
+            applied += 1
+
+    if unmatched:
+        logger.warning(
+            "Weight overlay %s had %d unmatched key(s) (first 5: %s)",
+            overlay_path, len(unmatched), unmatched[:5],
+        )
+    logger.info(
+        "Applied weight overlay %s: %d tensor(s) updated%s",
+        overlay_path,
+        applied,
+        f" ({skipped_meta} meta-device tensor(s) skipped for FSDP broadcast)" if skipped_meta else "",
+    )
+    return applied
+
+
+def copy_aux_tokenizer_files(model_path: str, output_dir: str) -> None:
+    """Preserve auxiliary tokenizer directories (e.g. ``tokenizer-compat/``) on save.
+
+    Some model families ship companion tokenizer compatibility files alongside
+    their checkpoint that ``tokenizer.save_pretrained()`` does not copy.
+    """
+    import shutil
+
+    src_root = None
+    if os.path.isdir(model_path):
+        src_root = model_path
+    else:
+        try:
+            from huggingface_hub import snapshot_download
+            src_root = snapshot_download(
+                model_path,
+                allow_patterns=["tokenizer-compat/*"],
+                local_files_only=True,
+            )
+        except Exception:
+            return
+
+    compat_src = os.path.join(src_root, "tokenizer-compat")
+    if os.path.isdir(compat_src):
+        compat_dst = os.path.join(output_dir, "tokenizer-compat")
+        if not os.path.exists(compat_dst):
+            shutil.copytree(compat_src, compat_dst)
+            logger.info("Preserved tokenizer-compat/ from %s into %s", model_path, output_dir)

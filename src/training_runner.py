@@ -85,8 +85,10 @@ from src.checkpoint_policy import (
     describe as describe_save_steps,
 )
 from src.utils import (
+    apply_weight_overlay,
     build_grimoire_config,
     calculate_effective_batch_size,
+    copy_aux_tokenizer_files,
     fix_vlm_state_dict_on_disk,
     get_num_gpus,
     get_torch_dtype,
@@ -1008,6 +1010,51 @@ def _serialize_uploaded_datasets(uploaded_datasets: dict, tmp_dir: str) -> Optio
     return ds_dir
 
 
+def _write_fsdp_accelerate_config(
+    tmp_dir: str,
+    *,
+    num_gpus: int,
+    mixed_precision: str,
+    transformer_layer_cls: Optional[str] = None,
+) -> str:
+    """Write an accelerate FSDP configuration YAML for multi-GPU sharded training."""
+    import yaml
+
+    fsdp_cfg: dict[str, Any] = {
+        "fsdp_auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
+        "fsdp_backward_prefetch": "BACKWARD_PRE",
+        "fsdp_cpu_ram_efficient_loading": True,
+        "fsdp_forward_prefetch": False,
+        "fsdp_offload_params": False,
+        "fsdp_sharding_strategy": "FULL_SHARD",
+        "fsdp_state_dict_type": "FULL_STATE_DICT",
+        "fsdp_sync_module_states": True,
+        "fsdp_use_orig_params": True,
+    }
+    if transformer_layer_cls:
+        fsdp_cfg["fsdp_transformer_layer_cls_to_wrap"] = transformer_layer_cls
+
+    accel_cfg = {
+        "compute_environment": "LOCAL_MACHINE",
+        "debug": False,
+        "distributed_type": "FSDP",
+        "downcast_bf16": "no",
+        "fsdp_config": fsdp_cfg,
+        "machine_rank": 0,
+        "main_training_function": "main",
+        "mixed_precision": mixed_precision,
+        "num_machines": 1,
+        "num_processes": num_gpus,
+        "rdzv_backend": "static",
+        "same_network": True,
+        "use_cpu": False,
+    }
+    fsdp_path = os.path.join(tmp_dir, "fsdp_config.yaml")
+    with open(fsdp_path, "w") as f:
+        yaml.safe_dump(accel_cfg, f, sort_keys=False)
+    return fsdp_path
+
+
 def run_training_distributed(
     job_id: str,
     config: Any,
@@ -1016,7 +1063,7 @@ def run_training_distributed(
     event_loop: Optional[asyncio.AbstractEventLoop] = None,
 ) -> None:
     """
-    Launch training as a subprocess via ``accelerate launch`` for multi-GPU DDP.
+    Launch training as a subprocess via ``accelerate launch`` for multi-GPU DDP or FSDP.
 
     This is the multi-GPU alternative to ``run_training_sync``.  It serialises
     the training configuration and uploaded datasets to temporary files, spawns
@@ -1080,17 +1127,30 @@ def run_training_distributed(
         worker_script = os.path.join(os.path.dirname(__file__), "train_worker.py")
         db_path = str(job_manager.db_path)
 
-        cmd = [
-            sys.executable, "-m", "accelerate.commands.launch",
-            "--num_processes", str(num_gpus),
-            "--mixed_precision", accel_mp,
-        ]
-        # --multi_gpu is only valid (and only meaningful) with >1 process.
-        # With num_gpus == 1 this launches an ordinary single-process run in
-        # its own subprocess — which is what isolates training from the API
-        # event loop (see _make_training_callback in merlina.py).
-        if num_gpus > 1:
-            cmd.append("--multi_gpu")
+        use_fsdp = getattr(config, "multi_gpu_strategy", "auto") == "fsdp" and num_gpus > 1
+        if use_fsdp:
+            fsdp_cfg_path = _write_fsdp_accelerate_config(
+                tmp_dir,
+                num_gpus=num_gpus,
+                mixed_precision=accel_mp,
+                transformer_layer_cls=getattr(config, "fsdp_transformer_layer_cls", None),
+            )
+            cmd = [
+                sys.executable, "-m", "accelerate.commands.launch",
+                "--config_file", fsdp_cfg_path,
+            ]
+        else:
+            cmd = [
+                sys.executable, "-m", "accelerate.commands.launch",
+                "--num_processes", str(num_gpus),
+                "--mixed_precision", accel_mp,
+            ]
+            # --multi_gpu is only valid (and only meaningful) with >1 process.
+            # With num_gpus == 1 this launches an ordinary single-process run in
+            # its own subprocess — which is what isolates training from the API
+            # event loop (see _make_training_callback in merlina.py).
+            if num_gpus > 1:
+                cmd.append("--multi_gpu")
         cmd += [
             worker_script,
             "--config-path", config_path,
@@ -1456,6 +1516,9 @@ def run_training_sync(
             ),
         )
 
+        if getattr(config, "weight_overlay", None):
+            apply_weight_overlay(model, config.weight_overlay)
+
         # Note: prepare_model_for_kbit_training is handled by GrimoireTrainer
         # when peft_config is provided, so we don't call it here.
 
@@ -1779,6 +1842,7 @@ def run_training_sync(
             lr_scheduler=config.lr_scheduler_type,
             disable_dropout=(training_mode in PREFERENCE_MODES or training_mode == "kto"),
             use_liger=config.use_liger,
+            freeze_modules=getattr(config, "freeze_modules", None),
             neftune_alpha=config.neftune_alpha,
             logging_steps=config.logging_steps,
             eval_steps=eval_steps,
@@ -1873,6 +1937,7 @@ def run_training_sync(
 
         final_output_dir = f"./models/{config.output_name}"
         trainer.save_model(final_output_dir)
+        copy_aux_tokenizer_files(model_path, final_output_dir)
         restore_adapter_base_ref(final_output_dir, config.base_model if is_store_ref(config.base_model) else None)
         write_provenance(final_output_dir, run_provenance)
 

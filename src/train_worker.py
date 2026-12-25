@@ -71,7 +71,12 @@ from src.model_families import (
 )
 from src.trainer_metrics import extract_extra_metrics, finite_or_none
 from src.model_card import generate_wandb_run_name
-from src.utils import build_grimoire_config, fix_vlm_state_dict_on_disk
+from src.utils import (
+    apply_weight_overlay,
+    build_grimoire_config,
+    copy_aux_tokenizer_files,
+    fix_vlm_state_dict_on_disk,
+)
 from src.checkpoint_policy import (
     resolve_save_steps,
     epoch_end_saves,
@@ -543,10 +548,22 @@ def run_worker(args):
         model_type = getattr(config, "model_type", "auto")
         auto_model_cls, is_vlm = _get_auto_model_class(model_path, model_type)
 
-        # KEY FIX: In DDP mode, each process loads the full model on its own GPU.
-        # device_map="auto" would spread across GPUs, breaking DDP.
-        device_map = {"": local_rank}
-        logger.info(f"Loading model on device cuda:{local_rank} (DDP mode)")
+        is_fsdp = (
+            getattr(config, "multi_gpu_strategy", "auto") == "fsdp"
+            or os.environ.get("ACCELERATE_USE_FSDP", "").lower() == "true"
+        )
+        if is_fsdp:
+            # Under FSDP, load on CPU with low_cpu_mem_usage=True (and let
+            # transformers/accelerate handle cpu_ram_efficient_loading +
+            # sync_module_states). Pinning the full model onto every GPU here
+            # would OOM before FSDP can shard it.
+            device_map = None
+            logger.info(f"Loading model on CPU for FSDP sharding (local_rank={local_rank})")
+        else:
+            # KEY FIX: In DDP mode, each process loads the full model on its own GPU.
+            # device_map="auto" would spread across GPUs, breaking DDP.
+            device_map = {"": local_rank}
+            logger.info(f"Loading model on device cuda:{local_rank} (DDP mode)")
 
         model = auto_model_cls.from_pretrained(
             model_path,
@@ -557,6 +574,9 @@ def run_worker(args):
                 bnb_config=bnb_config,
             ),
         )
+
+        if getattr(config, "weight_overlay", None):
+            apply_weight_overlay(model, config.weight_overlay)
 
         # LoRA setup
         peft_config = None
@@ -838,6 +858,7 @@ def run_worker(args):
             lr_scheduler=config.lr_scheduler_type,
             disable_dropout=(training_mode in PREFERENCE_MODES or training_mode == "kto"),
             use_liger=config.use_liger,
+            freeze_modules=getattr(config, "freeze_modules", None),
             neftune_alpha=config.neftune_alpha,
             logging_steps=config.logging_steps,
             eval_steps=eval_steps,
@@ -900,27 +921,32 @@ def run_worker(args):
 
         was_stopped = trainer.stopped_early
 
-        # ---- Save model (rank 0 only) ----
+        # ---- Save model (collective across all ranks; rank 0 writes files) ----
+        if is_main and job_manager:
+            job_manager.update_job(args.job_id, status="saving", progress=0.9)
+
+        # Embed chat template if needed before saving tokenizer
+        format_type = config.dataset.format.format_type
+        has_template = (
+            (hasattr(tokenizer, "chat_template") and tokenizer.chat_template is not None)
+            or has_chat_encoder(tokenizer)
+        )
+        if not has_template and format_type != "tokenizer":
+            chat_template = get_chat_template_for_format(format_type)
+            if chat_template:
+                tokenizer.chat_template = chat_template
+
+        final_output_dir = f"./models/{config.output_name}"
+        # Must run on ALL ranks: grimoire's save_model() executes distributed
+        # barriers and (under FSDP) collective state-dict gathering before
+        # rank 0 writes the checkpoint to disk.
+        trainer.save_model(final_output_dir)
+
         if is_main:
-            if job_manager:
-                job_manager.update_job(args.job_id, status="saving", progress=0.9)
-
-            # Embed chat template if needed
-            format_type = config.dataset.format.format_type
-            has_template = (
-                (hasattr(tokenizer, "chat_template") and tokenizer.chat_template is not None)
-                or has_chat_encoder(tokenizer)
-            )
-            if not has_template and format_type != "tokenizer":
-                chat_template = get_chat_template_for_format(format_type)
-                if chat_template:
-                    tokenizer.chat_template = chat_template
-
-            final_output_dir = f"./models/{config.output_name}"
-            trainer.save_model(final_output_dir)
-            if is_main and is_store_ref(config.base_model):
+            copy_aux_tokenizer_files(model_path, final_output_dir)
+            if is_store_ref(config.base_model):
                 restore_adapter_base_ref(final_output_dir, config.base_model)
-            if is_main and run_provenance is not None:
+            if run_provenance is not None:
                 from src.provenance import write_provenance
                 write_provenance(final_output_dir, run_provenance)
 

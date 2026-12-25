@@ -1,0 +1,320 @@
+"""Tests for FSDP multi-GPU support, full fine-tuning remote flow, freeze_modules, and weight overlays."""
+
+import json
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+import yaml
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from merlina import RemoteComputeConfig, TrainingConfig
+from src.model_families import build_model_load_kwargs
+from src.remote.inputs import metadata_config, restore_remote_inputs, stage_remote_inputs
+from src.remote.orchestrator import _stage_payload
+from src.remote.plan import build_remote_plan
+from src.remote.sizing import estimate_disk_gb
+from src.remote.spec import GpuOffer, ModelSpecs, SizingDecision, StagePlan
+from src.training_runner import _write_fsdp_accelerate_config
+from src.utils import apply_weight_overlay, build_grimoire_config, copy_aux_tokenizer_files
+
+
+class _MemoryArtifactStore:
+    kind = "s3"
+
+    def __init__(self):
+        self.dirs = {}
+
+    def describe(self):
+        return {"kind": "s3", "bucket": "test-bucket", "prefix": "runs/test"}
+
+    def push_dir(self, local_dir: Path, name: str):
+        local_dir = Path(local_dir)
+        self.dirs[name] = {
+            p.name: p.read_bytes() for p in local_dir.iterdir() if p.is_file()
+        }
+
+    def pull_dir(self, name: str, dest: Path):
+        dest = Path(dest)
+        dest.mkdir(parents=True, exist_ok=True)
+        for fname, content in self.dirs[name].items():
+            (dest / fname).write_bytes(content)
+
+
+class _FakeTensor:
+    """Minimal tensor double compatible with Merlina's mocked-torch pytest environment."""
+
+    def __init__(self, shape, device_type="cpu", dtype="bf16", value=0.0):
+        self.shape = tuple(shape)
+        self.device = MagicMock(type=device_type)
+        self.dtype = dtype
+        self.value = value
+        self.copied = None
+
+        class _Data:
+            def __init__(self, outer):
+                self._outer = outer
+
+            def copy_(self, src):
+                self._outer.copied = src
+
+        self.data = _Data(self)
+
+    def to(self, device=None, dtype=None):
+        return _FakeTensor(
+            self.shape,
+            device_type=getattr(device, "type", self.device.type),
+            dtype=dtype or self.dtype,
+            value=self.value,
+        )
+
+
+class TestConfigAndUtils:
+    def test_training_config_accepts_fsdp_freeze_and_overlay(self):
+        cfg = TrainingConfig(
+            output_name="full-ft-test",
+            use_lora=False,
+            multi_gpu_strategy="fsdp",
+            fsdp_transformer_layer_cls="Qwen3DecoderLayer",
+            freeze_modules=["vision_tower", "embed_tokens", "lm_head"],
+            weight_overlay="/tmp/overlay.safetensors",
+        )
+        assert cfg.multi_gpu_strategy == "fsdp"
+        assert cfg.fsdp_transformer_layer_cls == "Qwen3DecoderLayer"
+        assert cfg.freeze_modules == ["vision_tower", "embed_tokens", "lm_head"]
+        assert cfg.weight_overlay == "/tmp/overlay.safetensors"
+
+    def test_build_grimoire_config_guards_freeze_modules(self):
+        @dataclass
+        class OldGrimoireConfig:
+            output_dir: str = "./out"
+
+        with pytest.raises(RuntimeError, match="freeze_modules"):
+            build_grimoire_config(
+                OldGrimoireConfig,
+                output_dir="./out",
+                freeze_modules=["embed_tokens"],
+            )
+
+        # Disabled (None) is dropped quietly for backward compatibility
+        obj = build_grimoire_config(OldGrimoireConfig, output_dir="./out", freeze_modules=None)
+        assert obj.output_dir == "./out"
+
+    def test_build_model_load_kwargs_fsdp_device_map_none(self):
+        kwargs = build_model_load_kwargs(
+            attn_implementation="sdpa",
+            device_map=None,
+            torch_dtype="bf16",
+        )
+        assert "device_map" not in kwargs
+        assert kwargs["low_cpu_mem_usage"] is True
+        assert kwargs["dtype"] == "bf16"
+
+    def test_apply_weight_overlay_patches_and_skips_meta(self, tmp_path):
+        overlay_path = tmp_path / "overlay.safetensors"
+        overlay_path.write_bytes(b"fake-safetensors")
+
+        lm_head_w = _FakeTensor((6, 4), device_type="cpu")
+        other_w = _FakeTensor((4, 4), device_type="cpu")
+        model = MagicMock()
+        model.named_parameters.return_value = [("lm_head.weight", lm_head_w), ("other.weight", other_w)]
+        model.named_buffers.return_value = []
+
+        patch_t = _FakeTensor((6, 4), device_type="cpu", value=7.5)
+        with patch("safetensors.torch.load_file", return_value={"lm_head.weight": patch_t}):
+            n = apply_weight_overlay(model, str(overlay_path))
+        assert n == 1
+        assert lm_head_w.copied is not None
+        assert lm_head_w.copied.value == 7.5
+
+        # Meta tensors (non-rank-0 under FSDP cpu_ram_efficient_loading) are skipped cleanly
+        meta_w = _FakeTensor((6, 4), device_type="meta")
+        meta_model = MagicMock()
+        meta_model.named_parameters.return_value = [("lm_head.weight", meta_w)]
+        meta_model.named_buffers.return_value = []
+        with patch("safetensors.torch.load_file", return_value={"lm_head.weight": patch_t}):
+            assert apply_weight_overlay(meta_model, str(overlay_path)) == 0
+        assert meta_w.copied is None
+
+        # Shape mismatch raises clearly
+        bad_t = _FakeTensor((2, 2), device_type="cpu")
+        with patch("safetensors.torch.load_file", return_value={"lm_head.weight": bad_t}):
+            with pytest.raises(ValueError, match="shape mismatch"):
+                apply_weight_overlay(model, str(overlay_path))
+
+    def test_copy_aux_tokenizer_files(self, tmp_path):
+        src = tmp_path / "base_model"
+        (src / "tokenizer-compat").mkdir(parents=True)
+        (src / "tokenizer-compat" / "chat_template.jinja").write_text("{{ messages }}")
+        dst = tmp_path / "saved_model"
+        dst.mkdir()
+
+        copy_aux_tokenizer_files(str(src), str(dst))
+        assert (dst / "tokenizer-compat" / "chat_template.jinja").read_text() == "{{ messages }}"
+
+    def test_write_fsdp_accelerate_config_valid_yaml(self, tmp_path):
+        p_auto = _write_fsdp_accelerate_config(str(tmp_path), num_gpus=4, mixed_precision="bf16")
+        loaded = yaml.safe_load(Path(p_auto).read_text())
+        assert loaded["distributed_type"] == "FSDP"
+        assert loaded["num_processes"] == 4
+        assert loaded["mixed_precision"] == "bf16"
+        assert loaded["fsdp_config"]["fsdp_sharding_strategy"] == "FULL_SHARD"
+        assert loaded["fsdp_config"]["fsdp_state_dict_type"] == "FULL_STATE_DICT"
+        assert loaded["fsdp_config"]["fsdp_use_orig_params"] is True
+        assert loaded["fsdp_config"]["fsdp_cpu_ram_efficient_loading"] is True
+        assert loaded["fsdp_config"]["fsdp_sync_module_states"] is True
+        assert "fsdp_transformer_layer_cls_to_wrap" not in loaded["fsdp_config"]
+
+        p_cls = _write_fsdp_accelerate_config(
+            str(tmp_path),
+            num_gpus=2,
+            mixed_precision="bf16",
+            transformer_layer_cls="Qwen4MoeTextDecoderLayer",
+        )
+        loaded_cls = yaml.safe_load(Path(p_cls).read_text())
+        assert loaded_cls["fsdp_config"]["fsdp_transformer_layer_cls_to_wrap"] == "Qwen4MoeTextDecoderLayer"
+
+
+class TestRemoteFullFTAndFSDP:
+    def test_sizing_decision_maps_fsdp_strategy(self):
+        d = SizingDecision(
+            gpu_type_id="H100",
+            gpu_count=4,
+            cloud_type="secure",
+            vram_required_gb=250.0,
+            disk_required_gb=200.0,
+            est_cost_per_hr=12.0,
+            parallelism="fsdp",
+        )
+        assert d.multi_gpu_strategy == "fsdp"
+
+    def test_estimate_disk_gb_full_finetune_larger_than_lora(self):
+        specs = ModelSpecs(model_id="test/35b", total_params_b=35.0)
+        lora_disk = estimate_disk_gb(specs, full_finetune=False)
+        ft_disk = estimate_disk_gb(specs, full_finetune=True)
+        assert ft_disk > lora_disk + 60.0
+
+    def test_build_remote_plan_full_ft_uses_fsdp_and_skips_merge(self):
+        specs = ModelSpecs(
+            model_id="test/35b",
+            total_params_b=35.0,
+            hidden_size=4096,
+            num_layers=40,
+            num_attention_heads=32,
+            num_key_value_heads=8,
+            intermediate_size=11008,
+            vocab_size=150000,
+        )
+        offers = [
+            GpuOffer(
+                gpu_type_id="NVIDIA H100 NVL",
+                display_name="H100 NVL",
+                vram_gb=94.0,
+                price_per_hr_secure=3.19,
+                max_gpu_count=8,
+                available=True,
+            )
+        ]
+        cfg = TrainingConfig(
+            base_model="test/35b",
+            output_name="org/full-ft-model",
+            use_lora=False,
+            use_4bit=False,
+            optimizer_type="adafactor",
+            gradient_checkpointing=True,
+            push_to_hub=True,
+            remote=RemoteComputeConfig(enabled=True, gpu_type_id="NVIDIA H100 NVL", gpu_count=4),
+        )
+        plan = build_remote_plan(cfg, offers=offers, model_specs=specs, job_id="job-ft-1")
+        assert [s.name for s in plan.stages] == ["train"]
+        train_stage = plan.stage("train")
+        assert train_stage.sizing.parallelism == "fsdp"
+        assert train_stage.sizing.multi_gpu_strategy == "fsdp"
+        assert train_stage.artifacts_out == []
+        assert any("LoRA merge stage skipped" in w for w in plan.warnings)
+
+        # When push_to_hub=False and publish_to_store=False, emits ["model"] artifact
+        cfg_local = cfg.model_copy(update={"push_to_hub": False, "publish_to_store": False})
+        plan_local = build_remote_plan(cfg_local, offers=offers, model_specs=specs, job_id="job-ft-2")
+        assert plan_local.stage("train").artifacts_out == ["model"]
+
+    def test_stage_payload_sets_direct_push_for_full_ft(self):
+        cfg = TrainingConfig(
+            output_name="org/full-ft-model",
+            use_lora=False,
+            push_to_hub=True,
+        )
+        stage = StagePlan(name="train", target="remote", artifacts_out=[])
+        store = _MemoryArtifactStore()
+        payload = _stage_payload("job-1", stage, cfg, store, multi_gpu_strategy="fsdp")
+        assert payload["direct_push_to_hub"] is True
+        assert payload["config"]["push_to_hub"] is False
+        assert payload["config"]["multi_gpu_strategy"] == "fsdp"
+        assert payload["artifacts_out"] == []
+
+    def test_weight_overlay_staged_and_restored(self, tmp_path, monkeypatch):
+        overlay = tmp_path / "patch.safetensors"
+        overlay.write_bytes(b"SAFETENSORS_TEST_BYTES_1234567890")
+
+        from config import settings
+        monkeypatch.setattr(settings, "remote_local_data_roots", str(tmp_path))
+
+        store = _MemoryArtifactStore()
+        cfg = {
+            "base_model": "test/model",
+            "weight_overlay": str(overlay),
+            "dataset": {"source": {"source_type": "huggingface", "repo_id": "org/ds"}},
+        }
+        assert "weight_overlay" not in metadata_config(cfg)
+
+        staged = stage_remote_inputs(cfg, {}, store)
+        assert staged["weight_overlay"].startswith("artifact://overlay-")
+
+        restored = restore_remote_inputs(staged, store, tmp_path / "worker")
+        restored_path = Path(restored["weight_overlay"])
+        assert restored_path.is_file()
+        assert restored_path.read_bytes() == overlay.read_bytes()
+
+    def test_worker_entry_dispatches_fsdp_and_direct_pushes_hub(self, tmp_path):
+        from src.remote.worker_entry import WorkerState, _run_train_with_inputs
+
+        out_dir = Path("./models/org/full-ft-smoke")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+
+        try:
+            job_mgr = MagicMock()
+            job_mgr.get_job.return_value = MagicMock(status="completed", error=None)
+            state = WorkerState("job-fsdp", "train")
+            cfg_dict = TrainingConfig(
+                output_name="org/full-ft-smoke",
+                use_lora=False,
+                multi_gpu_strategy="fsdp",
+                hf_token="hf_dummy",
+            ).model_dump()
+            payload = {
+                "job_id": "job-fsdp",
+                "stage": "train",
+                "config": cfg_dict,
+                "artifact_store": {"kind": "s3", "bucket": "b", "prefix": "p"},
+                "artifacts_out": [],
+                "direct_push_to_hub": True,
+            }
+            fake_api = MagicMock()
+            with patch("src.training_runner._get_distributed_gpu_count", return_value=2), \
+                 patch("src.training_runner.run_training_distributed") as mock_dist, \
+                 patch("huggingface_hub.HfApi", return_value=fake_api):
+                _run_train_with_inputs(payload, cfg_dict, job_mgr, state)
+
+            mock_dist.assert_called_once()
+            fake_api.create_repo.assert_called_once_with(
+                "org/full-ft-smoke", private=True, exist_ok=True
+            )
+            fake_api.upload_folder.assert_called_once()
+            assert "hub:org/full-ft-smoke" in state.snapshot()["artifacts"]
+        finally:
+            import shutil
+            shutil.rmtree(Path("./models/org"), ignore_errors=True)

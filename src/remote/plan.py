@@ -149,6 +149,7 @@ def build_remote_plan(
             "conservative defaults; consider setting remote.gpu_type_id explicitly."
         )
 
+    use_lora = bool(getattr(config, "use_lora", True))
     vram_gb = estimate_train_vram_gb(
         model_specs,
         use_4bit=config.use_4bit,
@@ -157,14 +158,22 @@ def build_remote_plan(
         max_length=getattr(config, "max_length", 2048) or 2048,
         gradient_checkpointing=bool(getattr(config, "gradient_checkpointing", False)),
         training_mode=(config.training_mode or "orpo").lower(),
-        use_lora=bool(getattr(config, "use_lora", True)),
+        use_lora=use_lora,
         target_modules=getattr(config, "target_modules", None),
         modules_to_save=getattr(config, "modules_to_save", None),
         optimizer_type=getattr(config, "optimizer_type", None) or "paged_adamw_8bit",
         attn_implementation=getattr(config, "attn_implementation", None) or "auto",
         use_liger=bool(getattr(config, "use_liger", False)),
     )
-    disk_gb = estimate_disk_gb(model_specs)
+    disk_gb = estimate_disk_gb(model_specs, full_finetune=not use_lora)
+
+    requested_strategy = getattr(config, "multi_gpu_strategy", "auto")
+    if requested_strategy == "fsdp" or (not use_lora and requested_strategy != "single"):
+        multi_gpu_parallelism = "fsdp"
+    elif requested_strategy == "ddp":
+        multi_gpu_parallelism = "ddp"
+    else:
+        multi_gpu_parallelism = "model_parallel"
 
     decision = pick_instance(
         vram_gb,
@@ -174,6 +183,7 @@ def build_remote_plan(
         max_cost_per_hr=remote.max_cost_per_hr,
         gpu_type_id=remote.gpu_type_id,
         gpu_count=remote.gpu_count,
+        multi_gpu_parallelism=multi_gpu_parallelism,
     )
     if model_specs.is_moe:
         decision.rationale.append(
@@ -186,24 +196,38 @@ def build_remote_plan(
             "prices and availability are approximate."
         )
 
+    if use_lora:
+        train_artifacts_out = ["adapter"]
+    elif getattr(config, "push_to_hub", False) or getattr(config, "publish_to_store", False):
+        # Full fine-tunes publish directly from the training worker to avoid
+        # double-uploading tens/hundreds of GB through the job artifact store.
+        train_artifacts_out = []
+    else:
+        train_artifacts_out = ["model"]
+
     stages = [StagePlan(
         name="train",
         target="remote",
         sizing=decision,
-        artifacts_out=["adapter"],
+        artifacts_out=train_artifacts_out,
     )]
 
-    merge_target, merge_notes = _resolve_merge_target(remote.merge_strategy, model_specs)
-    if merge_target != "skip":
-        stages.append(StagePlan(
-            name="merge",
-            target=merge_target,
-            artifacts_in=["adapter"],
-            artifacts_out=["merged"],
-            notes=merge_notes,
-        ))
+    if not use_lora:
+        warnings.append(
+            "Full fine-tuning produces a standalone model; LoRA merge stage skipped."
+        )
     else:
-        warnings.extend(merge_notes)
+        merge_target, merge_notes = _resolve_merge_target(remote.merge_strategy, model_specs)
+        if merge_target != "skip":
+            stages.append(StagePlan(
+                name="merge",
+                target=merge_target,
+                artifacts_in=["adapter"],
+                artifacts_out=["merged"],
+                notes=merge_notes,
+            ))
+        else:
+            warnings.extend(merge_notes)
 
     return RemotePlan(
         job_id=job_id,

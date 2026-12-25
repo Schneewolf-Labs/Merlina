@@ -169,12 +169,16 @@ def run_training_remote(
             lifecycle=lifecycle, owner=owner, execution_guard=execution_guard,
         )
 
-        # ---- Pull the adapter home ----
-        _update(job_manager, event_loop, job_id, status="downloading", progress=0.92,
-                message="Pulling trained adapter from artifact store")
+        # ---- Pull the artifact home (when the train stage wrote one to the store) ----
         output_dir = Path("./models") / config.output_name
-        store.pull_dir("adapter", output_dir)
-        job_manager.update_job(job_id, output_dir=str(output_dir))
+        is_full_ft = not bool(getattr(config, "use_lora", True))
+        if train_stage.artifacts_out:
+            artifact_name = train_stage.artifacts_out[0]
+            label = "model" if is_full_ft else "adapter"
+            _update(job_manager, event_loop, job_id, status="downloading", progress=0.92,
+                    message=f"Pulling trained {label} from artifact store")
+            store.pull_dir(artifact_name, output_dir)
+            job_manager.update_job(job_id, output_dir=str(output_dir))
 
         # ---- Stage 2: merge (local / remote / skipped per plan) ----
         merge_stage = plan.stage("merge")
@@ -204,9 +208,9 @@ def run_training_remote(
                     mirror_job_fields=False,
                     lifecycle=lifecycle, owner=owner, execution_guard=execution_guard,
                 )
-        elif getattr(config, "publish_to_store", False):
+        elif not is_full_ft and getattr(config, "publish_to_store", False):
             _publish_local_to_store(job_manager, event_loop, job_id, config, output_dir, None)
-        if merge_stage is None and config.push_to_hub:
+        if not is_full_ft and merge_stage is None and config.push_to_hub:
             # Adapter-only publish: the artifact we pulled is small.
             _update(job_manager, event_loop, job_id, status="uploading", progress=0.97,
                     message="Publishing adapter to the HuggingFace Hub")
@@ -550,9 +554,13 @@ def _stage_payload(job_id: str, stage: StagePlan, config: Any, store: ArtifactSt
     import copy
     config_dict = copy.deepcopy(prepared_config) if prepared_config is not None else config.model_dump()
     # Workers must never re-dispatch to remote, publish from the train
-    # stage, or export GGUFs on rented metal (publishing is a control-plane
-    # or merge-stage concern).
+    # stage (except full fine-tunes which publish straight from the worker to
+    # avoid double-uploading full checkpoints through the job artifact store),
+    # or export GGUFs on rented metal.
     config_dict["remote"] = None
+    is_full_ft = not bool(config_dict.get("use_lora", True))
+    wants_hub = bool(config_dict.get("push_to_hub"))
+    wants_store = bool(config_dict.get("publish_to_store"))
     if stage.name == "train":
         config_dict["push_to_hub"] = False
         config_dict["export_gguf"] = False
@@ -567,20 +575,22 @@ def _stage_payload(job_id: str, stage: StagePlan, config: Any, store: ArtifactSt
         "artifacts_in": stage.artifacts_in,
         "artifacts_out": stage.artifacts_out,
     }
+    if stage.name == "train" and is_full_ft and wants_hub:
+        payload["direct_push_to_hub"] = True
     # A store: base model is pulled by the worker from the model store (same
     # bucket and credentials as the artifacts, under models/).
     from src.model_refs import remote_store_description
     model_store_desc = remote_store_description(config_dict.get("base_model"))
     if model_store_desc:
         payload["model_store"] = model_store_desc
-    if stage.name == "merge" and config_dict.get("publish_to_store"):
-        # The merge worker publishes the merged model straight to models/,
+    if (stage.name == "merge" or (stage.name == "train" and is_full_ft)) and wants_store:
+        # Publish the full/merged model straight to models/ from the worker,
         # so it never travels back through the control plane.
         from src.remote.artifacts import model_store
         from src.model_refs import ModelRefError
         store_desc = model_store()
         if getattr(store_desc, "tier", None) == "internal":
-            raise ModelRefError("publish_to_store on a remote merge needs the external (R2) tier")
+            raise ModelRefError("publish_to_store on a remote worker needs the external (R2) tier")
         payload["publish_store"] = store_desc.describe()
     return payload
 

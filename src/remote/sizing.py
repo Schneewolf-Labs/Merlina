@@ -375,10 +375,15 @@ def tensor_parallel_counts(specs: Optional[ModelSpecs], max_count: int = 8) -> L
     return counts
 
 
-def estimate_disk_gb(specs: ModelSpecs, *, merge_stage: bool = False) -> float:
+def estimate_disk_gb(
+    specs: ModelSpecs,
+    *,
+    merge_stage: bool = False,
+    full_finetune: bool = False,
+) -> float:
     """
     Disk needed on the instance: base weights download + checkpoints.
-    A merge stage holds base + merged copies simultaneously.
+    A merge stage or full fine-tune holds base + full saved weights simultaneously.
     """
     gib = 1024 ** 3
     if specs.weight_bytes_total:
@@ -387,8 +392,8 @@ def estimate_disk_gb(specs: ModelSpecs, *, merge_stage: bool = False) -> float:
         weights_gb = (specs.total_params_b or 1.0) * BYTES_PER_PARAM_BF16
 
     base_overhead = 30.0  # container image, pip cache, datasets, logs
-    if merge_stage:
-        return round(weights_gb * 2.2 + base_overhead, 0)
+    if merge_stage or full_finetune:
+        return round(weights_gb * 2.3 + base_overhead, 0)
     # Training keeps the HF download + adapter checkpoints (small)
     return round(weights_gb * 1.1 + 10.0 + base_overhead, 0)
 
@@ -403,6 +408,7 @@ def pick_instance(
     gpu_type_id: Optional[str] = None,
     gpu_count: Optional[int] = None,
     gpu_counts: Optional[List[int]] = None,
+    multi_gpu_parallelism: str = "model_parallel",
 ) -> SizingDecision:
     """
     Choose the cheapest feasible (gpu_type, count) for a training stage.
@@ -441,7 +447,7 @@ def pick_instance(
             vram_required_gb=vram_required_gb,
             disk_required_gb=disk_required_gb,
             est_cost_per_hr=price * count if price else None,
-            parallelism="single_gpu" if count == 1 else "model_parallel",
+            parallelism="single_gpu" if count == 1 else multi_gpu_parallelism,
             rationale=rationale,
         )
 
@@ -467,7 +473,7 @@ def pick_instance(
                 vram_required_gb=vram_required_gb,
                 disk_required_gb=disk_required_gb,
                 est_cost_per_hr=cost,
-                parallelism="single_gpu" if count == 1 else "model_parallel",
+                parallelism="single_gpu" if count == 1 else multi_gpu_parallelism,
                 rationale=list(rationale),
             )
             if _is_better(candidate, best):

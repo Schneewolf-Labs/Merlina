@@ -20,6 +20,7 @@ from .artifacts import ArtifactStore
 INPUT_VERSION = 1
 FORMATS = {"json", "jsonl", "csv", "parquet"}
 REFERENCE = re.compile(r"^artifact://(input-[0-9]+-[a-f0-9]{64})$")
+OVERLAY_REFERENCE = re.compile(r"^artifact://(overlay-[a-f0-9]{64})$")
 # Operator data may only be staged into an operator-controlled bucket, never
 # a third-party repo such as the default HF artifact store.
 OPERATOR_STORE_KINDS = {"s3"}
@@ -42,6 +43,7 @@ def metadata_config(config: dict) -> dict:
     for source in _sources(cleaned):
         for key in ("dataset_id", "file_path"):
             source.pop(key, None)
+    cleaned.pop("weight_overlay", None)
     return cleaned
 
 
@@ -261,6 +263,34 @@ def stage_remote_inputs(config: dict, uploads: dict, store: ArtifactStore,
         except Exception:
             # Provider errors can contain credentials or local file paths.
             raise RemoteInputError(f"Could not stage remote dataset source {index}.") from None
+
+    overlay_path = prepared.get("weight_overlay")
+    if overlay_path:
+        require_operator_store(getattr(store, "kind", None))
+        try:
+            with tempfile.TemporaryDirectory(prefix="merlina-overlay-") as temporary:
+                work = Path(temporary)
+                original = allowed_local_file(overlay_path)
+                if Path(overlay_path).is_symlink() or original.suffix.lower() != ".safetensors":
+                    raise RemoteInputError("Remote weight_overlay must be an existing .safetensors regular file.")
+                data = work / "overlay.safetensors"
+                shutil.copyfile(original, data)
+                digest = _digest(data)
+                manifest = {
+                    "version": INPUT_VERSION,
+                    "file": data.name,
+                    "sha256": digest,
+                    "size_bytes": data.stat().st_size,
+                }
+                manifest_bytes = json.dumps(manifest, sort_keys=True).encode("utf-8")
+                name = f"overlay-{hashlib.sha256(manifest_bytes).hexdigest()}"
+                (work / "overlay.json").write_bytes(manifest_bytes)
+                store.push_dir(work, name)
+                prepared["weight_overlay"] = f"artifact://{name}"
+        except RemoteInputError:
+            raise
+        except Exception:
+            raise RemoteInputError("Could not stage remote weight_overlay file.") from None
     return prepared
 
 
@@ -301,4 +331,33 @@ def restore_remote_inputs(config: dict, store: ArtifactStore, root: Path) -> dic
             raise
         except Exception:
             raise RemoteInputError(f"Could not restore remote dataset source {index}.") from None
+
+    overlay_ref = restored.get("weight_overlay")
+    if overlay_ref:
+        match = OVERLAY_REFERENCE.fullmatch(overlay_ref)
+        if not match:
+            raise RemoteInputError("Worker weight_overlay requires a staged artifact reference.")
+        try:
+            destination = root / "weight-overlay"
+            store.pull_dir(match[1], destination)
+            manifest_path = destination / "overlay.json"
+            if manifest_path.is_symlink():
+                raise RemoteInputError("Invalid overlay manifest.")
+            manifest_bytes = manifest_path.read_bytes()
+            if not match[1].endswith("-" + hashlib.sha256(manifest_bytes).hexdigest()):
+                raise RemoteInputError("Remote weight_overlay manifest failed its integrity check.")
+            manifest = json.loads(manifest_bytes)
+            if (manifest.get("version") != INPUT_VERSION
+                    or manifest.get("file") != "overlay.safetensors"):
+                raise RemoteInputError("Unsupported or invalid overlay manifest.")
+            data = destination / "overlay.safetensors"
+            if (data.is_symlink() or not data.is_file()
+                    or data.stat().st_size != manifest.get("size_bytes")
+                    or _digest(data) != manifest.get("sha256")):
+                raise RemoteInputError("Remote weight_overlay failed its integrity check.")
+            restored["weight_overlay"] = str(data.resolve())
+        except RemoteInputError:
+            raise
+        except Exception:
+            raise RemoteInputError("Could not restore remote weight_overlay.") from None
     return restored
