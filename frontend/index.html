@@ -180,6 +180,7 @@
                         <select id="multi-gpu-strategy" class="magic-select">
                             <option value="auto">Auto (DDP when multiple GPUs selected)</option>
                             <option value="ddp">DDP (Distributed Data Parallel)</option>
+                            <option value="fsdp">FSDP (Fully Sharded Data Parallel)</option>
                             <option value="single">Single Process (Model Parallelism)</option>
                         </select>
                         <small style="color: var(--text-muted); font-size: var(--font-size-sm);">
