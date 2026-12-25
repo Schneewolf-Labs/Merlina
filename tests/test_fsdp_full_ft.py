@@ -358,3 +358,67 @@ class TestRemoteFullFTAndFSDP:
         )
         assert check_remote_compatible(cfg_good) == []
 
+    def test_build_fsdp_meta_skeleton_keeps_params_on_meta_and_ties_weights(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from src.train_worker import _build_fsdp_meta_skeleton
+
+        events = []
+
+        @contextmanager
+        def fake_init_empty_weights():
+            events.append("enter_empty")
+            yield
+            events.append("exit_empty")
+
+        fp32_mod = MagicMock()
+        bf16_mod = MagicMock()
+        fake_model = MagicMock()
+        fake_model.tie_weights.side_effect = lambda: events.append("tie_weights")
+        fake_model._get_dtype_plan.return_value = {"router": "float32"}
+        fake_model.named_modules.return_value = [
+            ("model.layers.0.router", fp32_mod),
+            ("model.layers.0.mlp", bf16_mod),
+        ]
+
+        fake_auto_cls = MagicMock()
+        fake_auto_cls.from_config.side_effect = lambda cfg, **kw: (
+            events.append(("from_config", kw)),
+            fake_model,
+        )[1]
+
+        plain_cfg = SimpleNamespace(model_type="qwen3")
+        with patch("src.train_worker.AutoConfig") as mock_ac, \
+             patch("accelerate.init_empty_weights", fake_init_empty_weights):
+            mock_ac.from_pretrained.return_value = plain_cfg
+            m = _build_fsdp_meta_skeleton(
+                fake_auto_cls,
+                "org/model",
+                torch_dtype="bfloat16",
+                attn_implementation="sdpa",
+            )
+
+        assert m is fake_model
+        # tie_weights must run AFTER exiting init_empty_weights so tied params share identity
+        assert events == [
+            "enter_empty",
+            ("from_config", {"dtype": "bfloat16", "attn_implementation": "sdpa", "trust_remote_code": True}),
+            "exit_empty",
+            "tie_weights",
+        ]
+        fp32_mod.to.assert_called_once()
+        bf16_mod.to.assert_not_called()
+
+        # Native pre-quantized checkpoints must fall back to from_pretrained
+        quant_cfg = SimpleNamespace(model_type="deepseek", quantization_config={"quant_method": "fp8"})
+        with patch("src.train_worker.AutoConfig") as mock_ac:
+            mock_ac.from_pretrained.return_value = quant_cfg
+            assert _build_fsdp_meta_skeleton(
+                fake_auto_cls,
+                "org/fp8-model",
+                torch_dtype="bfloat16",
+                attn_implementation="sdpa",
+            ) is None
+
+
+

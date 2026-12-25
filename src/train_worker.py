@@ -108,6 +108,47 @@ def _detect_is_vlm(model_name: str) -> bool:
     return False
 
 
+def _build_fsdp_meta_skeleton(
+    auto_model_cls,
+    model_path: str,
+    *,
+    torch_dtype,
+    attn_implementation: str,
+):
+    """Build a zero-RAM ``meta``-device model skeleton for non-zero FSDP ranks.
+
+    Transformers >= 5.x's refactored ``from_pretrained()`` materializes full
+    weights on every rank even when ``FSDP_CPU_RAM_EFFICIENT_LOADING=true``.
+    Using ``accelerate.init_empty_weights()`` keeps all parameters on ``meta``
+    (0 bytes of CPU RAM) while keeping small non-persistent buffers (e.g. RoPE
+    ``inv_freq``) on CPU. ``FSDP(..., sync_module_states=True)`` then
+    broadcasts rank 0's loaded weights (and any weight overlay) to all ranks.
+
+    Returns ``None`` if the checkpoint declares a native ``quantization_config``
+    (which must go through ``from_pretrained`` quantization hooks).
+    """
+    from accelerate import init_empty_weights
+
+    auto_cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    if getattr(auto_cfg, "quantization_config", None) is not None:
+        return None
+    with init_empty_weights():
+        model = auto_model_cls.from_config(
+            auto_cfg,
+            dtype=torch_dtype,
+            attn_implementation=attn_implementation,
+            trust_remote_code=True,
+        )
+    if hasattr(model, "tie_weights"):
+        model.tie_weights()
+    dtype_plan = model._get_dtype_plan(torch_dtype) if hasattr(model, "_get_dtype_plan") else {}
+    if dtype_plan:
+        for mod_name, mod in model.named_modules():
+            if any(pat in mod_name for pat in dtype_plan):
+                mod.to(dtype=torch.float32)
+    return model
+
+
 def _get_auto_model_class(model_name: str, model_type: str = "auto"):
     """Return the appropriate AutoModel class for loading."""
     if model_type == "vlm":
@@ -574,15 +615,44 @@ def run_worker(args):
             device_map = {"": local_rank}
             logger.info(f"Loading model on device cuda:{local_rank} (DDP mode)")
 
-        model = auto_model_cls.from_pretrained(
-            model_path,
-            **build_model_load_kwargs(
-                attn_implementation=attn_implementation,
-                device_map=device_map,
-                torch_dtype=torch_dtype,
-                bnb_config=bnb_config,
-            ),
+        fsdp_cpu_efficient = (
+            is_fsdp
+            and bnb_config is None
+            and os.environ.get("FSDP_CPU_RAM_EFFICIENT_LOADING", "").lower() in ("1", "true", "yes")
         )
+        model = None
+        if fsdp_cpu_efficient and global_rank != 0:
+            try:
+                model = _build_fsdp_meta_skeleton(
+                    auto_model_cls,
+                    model_path,
+                    torch_dtype=torch_dtype,
+                    attn_implementation=attn_implementation,
+                )
+                if model is not None:
+                    logger.warning(
+                        "FSDP CPU-RAM-efficient loading: initialized meta skeleton on rank=%d "
+                        "(0 B weight RAM; rank 0 will broadcast weights via sync_module_states)",
+                        global_rank,
+                    )
+            except Exception as e:
+                logger.warning(
+                    "FSDP meta skeleton init failed on rank=%d (%s); falling back to from_pretrained",
+                    global_rank,
+                    e,
+                )
+                model = None
+
+        if model is None:
+            model = auto_model_cls.from_pretrained(
+                model_path,
+                **build_model_load_kwargs(
+                    attn_implementation=attn_implementation,
+                    device_map=device_map,
+                    torch_dtype=torch_dtype,
+                    bnb_config=bnb_config,
+                ),
+            )
 
         if getattr(config, "weight_overlay", None):
             apply_weight_overlay(model, config.weight_overlay)
