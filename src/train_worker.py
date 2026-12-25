@@ -553,6 +553,15 @@ def run_worker(args):
             or os.environ.get("ACCELERATE_USE_FSDP", "").lower() == "true"
         )
         if is_fsdp:
+            # Avoid transformers 5.x auto-downloading/mutating Hub kernels inside
+            # model.train() after FSDP has already wrapped layers across ranks.
+            os.environ.setdefault("USE_HUB_KERNELS", "0")
+            # Initialize torch.distributed via Accelerate's PartialState BEFORE
+            # from_pretrained() so transformers' is_fsdp_enabled() returns True
+            # and fsdp_cpu_ram_efficient_loading loads weights only on local rank 0
+            # (leaving non-zero ranks on meta device until sync_module_states).
+            from accelerate import PartialState
+            PartialState()
             # Under FSDP, load on CPU with low_cpu_mem_usage=True (and let
             # transformers/accelerate handle cpu_ram_efficient_loading +
             # sync_module_states). Pinning the full model onto every GPU here

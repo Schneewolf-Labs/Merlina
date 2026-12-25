@@ -95,11 +95,19 @@ def check_remote_compatible(config: Any) -> List[str]:
                     problems.append(str(error))
         elif kind != "huggingface":
             problems.append("Unsupported remote dataset source type.")
+    overlay_path = getattr(config, "weight_overlay", None)
+    if overlay_path:
+        try:
+            resolved_overlay = allowed_local_file(overlay_path)
+            if resolved_overlay.suffix.lower() != ".safetensors":
+                problems.append("Remote weight_overlay must be a .safetensors file.")
+        except RemoteInputError as error:
+            problems.append(str(error))
     location = remote_artifact_location(settings)
     if location is not None and location.tier == "internal":
         problems.append("ARTIFACT_STORE=internal is LAN-only, so remote workers cannot reach "
                         "it. Remote runs need ARTIFACT_STORE=external (or hf_hub).")
-    if any(getattr(src, "source_type", "huggingface") != "huggingface" for src in sources):
+    if any(getattr(src, "source_type", "huggingface") != "huggingface" for src in sources) or overlay_path:
         try:
             require_operator_store(location if location is not None else "hf_hub")
         except RemoteInputError as error:

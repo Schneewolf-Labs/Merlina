@@ -318,3 +318,43 @@ class TestRemoteFullFTAndFSDP:
         finally:
             import shutil
             shutil.rmtree(Path("./models/org"), ignore_errors=True)
+
+    def test_check_remote_compatible_validates_weight_overlay(self, tmp_path, monkeypatch):
+        from config import settings
+        from src.remote.plan import check_remote_compatible
+
+        monkeypatch.setattr(settings, "remote_local_data_roots", str(tmp_path))
+        monkeypatch.setattr(settings, "artifact_store", "external")
+        monkeypatch.setattr(settings, "storage_external_endpoint", "https://s3.example.test")
+        monkeypatch.setattr(settings, "storage_external_bucket", "bucket")
+        monkeypatch.setattr(settings, "storage_external_access_key", "ak")
+        monkeypatch.setattr(settings, "storage_external_secret_key", "sk")
+
+        bad_ext = tmp_path / "overlay.bin"
+        bad_ext.write_bytes(b"123")
+        cfg_bad = TrainingConfig(
+            base_model="org/model",
+            output_name="out",
+            weight_overlay=str(bad_ext),
+        )
+        problems = check_remote_compatible(cfg_bad)
+        assert any(".safetensors" in p for p in problems)
+
+        missing = tmp_path / "missing.safetensors"
+        cfg_missing = TrainingConfig(
+            base_model="org/model",
+            output_name="out",
+            weight_overlay=str(missing),
+        )
+        problems = check_remote_compatible(cfg_missing)
+        assert problems
+
+        good = tmp_path / "overlay.safetensors"
+        good.write_bytes(b"123")
+        cfg_good = TrainingConfig(
+            base_model="org/model",
+            output_name="out",
+            weight_overlay=str(good),
+        )
+        assert check_remote_compatible(cfg_good) == []
+

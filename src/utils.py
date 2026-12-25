@@ -423,8 +423,8 @@ def apply_weight_overlay(model: torch.nn.Module, overlay_path: str) -> int:
         raise FileNotFoundError(f"Weight overlay file not found: {overlay_path}")
 
     overlay = load_file(overlay_path, device="cpu")
-    params = dict(model.named_parameters())
-    buffers = dict(model.named_buffers())
+    params = dict(model.named_parameters(remove_duplicate=False))
+    buffers = dict(model.named_buffers(remove_duplicate=False))
 
     applied = 0
     skipped_meta = 0
