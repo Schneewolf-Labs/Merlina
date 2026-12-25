@@ -114,8 +114,18 @@ class TestConfigAndUtils:
         assert kwargs["dtype"] == "bf16"
 
     def test_apply_weight_overlay_patches_and_skips_meta(self, tmp_path):
+        import sys
+        import types
+
         overlay_path = tmp_path / "overlay.safetensors"
         overlay_path.write_bytes(b"fake-safetensors")
+
+        def _fake_safetensors(return_value):
+            st_mod = types.ModuleType("safetensors")
+            st_torch = types.ModuleType("safetensors.torch")
+            st_torch.load_file = MagicMock(return_value=return_value)
+            st_mod.torch = st_torch
+            return {"safetensors": st_mod, "safetensors.torch": st_torch}
 
         lm_head_w = _FakeTensor((6, 4), device_type="cpu")
         other_w = _FakeTensor((4, 4), device_type="cpu")
@@ -124,7 +134,7 @@ class TestConfigAndUtils:
         model.named_buffers.return_value = []
 
         patch_t = _FakeTensor((6, 4), device_type="cpu", value=7.5)
-        with patch("safetensors.torch.load_file", return_value={"lm_head.weight": patch_t}):
+        with patch.dict(sys.modules, _fake_safetensors({"lm_head.weight": patch_t})):
             n = apply_weight_overlay(model, str(overlay_path))
         assert n == 1
         assert lm_head_w.copied is not None
@@ -135,13 +145,13 @@ class TestConfigAndUtils:
         meta_model = MagicMock()
         meta_model.named_parameters.return_value = [("lm_head.weight", meta_w)]
         meta_model.named_buffers.return_value = []
-        with patch("safetensors.torch.load_file", return_value={"lm_head.weight": patch_t}):
+        with patch.dict(sys.modules, _fake_safetensors({"lm_head.weight": patch_t})):
             assert apply_weight_overlay(meta_model, str(overlay_path)) == 0
         assert meta_w.copied is None
 
         # Shape mismatch raises clearly
         bad_t = _FakeTensor((2, 2), device_type="cpu")
-        with patch("safetensors.torch.load_file", return_value={"lm_head.weight": bad_t}):
+        with patch.dict(sys.modules, _fake_safetensors({"lm_head.weight": bad_t})):
             with pytest.raises(ValueError, match="shape mismatch"):
                 apply_weight_overlay(model, str(overlay_path))
 
