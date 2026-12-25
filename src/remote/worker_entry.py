@@ -266,7 +266,7 @@ def _run_train_with_inputs(payload, runtime_config, job_manager, state):
     )
 
     num_gpus = _get_distributed_gpu_count(config)
-    if config.multi_gpu_strategy == "ddp" and num_gpus > 1:
+    if config.multi_gpu_strategy in ("ddp", "fsdp") and num_gpus > 1:
         run_training_distributed(job_id, config, job_manager, {}, None)
     else:
         run_training_sync(job_id, config, job_manager, {}, None)
@@ -280,10 +280,32 @@ def _run_train_with_inputs(payload, runtime_config, job_manager, state):
         raise RuntimeError(f"Training finished but no output at {output_dir}")
 
     state.set_state(STATE_PUSHING)
-    store = _resolve_store(payload)
-    for artifact in payload.get("artifacts_out") or ["adapter"]:
-        store.push_dir(output_dir, artifact)
-        state.add_artifact(artifact)
+    artifacts_out = payload.get("artifacts_out")
+    if artifacts_out is None:
+        artifacts_out = ["adapter"]
+    if artifacts_out:
+        store = _resolve_store(payload)
+        for artifact in artifacts_out:
+            store.push_dir(output_dir, artifact)
+            state.add_artifact(artifact)
+    if payload.get("direct_push_to_hub"):
+        from huggingface_hub import HfApi
+        config_dict = payload["config"]
+        token = config_dict.get("hf_token") or os.environ.get("HF_TOKEN")
+        api = HfApi(token=token)
+        repo_id = config_dict["output_name"]
+        api.create_repo(repo_id, private=config_dict.get("hf_hub_private", True),
+                        exist_ok=True)
+        api.upload_folder(folder_path=str(output_dir), repo_id=repo_id,
+                          commit_message="Upload from Merlina remote run")
+        state.add_artifact(f"hub:{repo_id}")
+    if payload.get("publish_store"):
+        from src.store_publish import publish_to_store
+        config_dict = payload["config"]
+        name = config_dict.get("store_model_name") or str(config_dict["output_name"]).rsplit("/", 1)[-1]
+        result = publish_to_store(output_dir, name,
+                                  store=store_from_description(payload["publish_store"]))
+        state.add_artifact(result["ref"])
 
 
 def run_merge_stage(payload: Dict[str, Any], job_manager: JobManager,

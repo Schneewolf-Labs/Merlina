@@ -116,7 +116,8 @@ class SizingDecision:
     disk_required_gb: float
     est_cost_per_hr: Optional[float]
     # "single_gpu" fits on one GPU; "model_parallel" shards layers across
-    # GPUs via device_map=auto (single process); "ddp" replicates per GPU.
+    # GPUs via device_map=auto (single process); "ddp" replicates per GPU;
+    # "fsdp" shards weights/grads/optimizer states across GPUs via PyTorch FSDP.
     parallelism: str = "single_gpu"
     rationale: List[str] = field(default_factory=list)
 
@@ -127,6 +128,8 @@ class SizingDecision:
             return "single"
         if self.parallelism == "ddp":
             return "ddp"
+        if self.parallelism == "fsdp":
+            return "fsdp"
         return "single"
 
 

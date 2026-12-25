@@ -268,6 +268,11 @@ export function buildTrainingConfig({ gpuManager = null, includeSecrets = true }
 
         // GPU
         multi_gpu_strategy: str('multi-gpu-strategy', 'auto'),
+        // FSDP / full-FT options — API-only for now, no form UI yet.
+        // Emitted as null so saved presets round-trip through TrainingConfig.
+        fsdp_transformer_layer_cls: null,
+        freeze_modules: null,
+        weight_overlay: null,
 
         // Remote execution (rented compute) — API-only for now, no form UI
         // yet. Emitted as null so saved presets round-trip through

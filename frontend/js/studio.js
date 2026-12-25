@@ -53,7 +53,7 @@ export class Studio {
         const gpus = Array.from(document.getElementById('gpu-selection')?.selectedOptions || [])
             .filter(option => option.value !== '');
         const hardware = gpus.length ? `${gpus.length} GPU${gpus.length > 1 ? 's' : ''} selected` : 'Auto-detect GPUs';
-        const strategyNames = { auto: 'customize hardware', ddp: 'distributed training', single: 'single process' };
+        const strategyNames = { auto: 'customize hardware', ddp: 'distributed training', fsdp: 'FSDP sharded', single: 'single process' };
         setText('compute-summary', `${hardware} · ${strategyNames[strategy?.value] || 'customize hardware'}`);
     }
 

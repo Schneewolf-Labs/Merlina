@@ -223,9 +223,12 @@ def build_model_load_kwargs(
     """
     kwargs: dict[str, Any] = {
         "attn_implementation": attn_implementation,
-        "device_map": device_map,
         "trust_remote_code": True,
     }
+    if device_map is None:
+        kwargs["low_cpu_mem_usage"] = True
+    else:
+        kwargs["device_map"] = device_map
     if bnb_config is not None:
         kwargs["quantization_config"] = bnb_config
     else:

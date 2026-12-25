@@ -43,16 +43,21 @@ RUN mkdir -p /wheels \
 # ---------------------------------------------------------------------------
 FROM pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
 
-# git: HuggingFace Hub downloads (store: models and swl:// datasets come from S3 instead); curl: healthcheck
+# git: HuggingFace Hub downloads (store: models and swl:// datasets come from S3 instead)
+# curl: healthcheck
+# gcc + libc6-dev: required by Triton at runtime to compile its CUDA driver shim
+#   (used by flash-linear-attention, kernels-community/liger-kernels, torch.compile)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git curl \
+    && apt-get install -y --no-install-recommends git curl gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Install Python deps first so code changes don't bust the dependency layer
+# Install Python deps first so code changes don't bust the dependency layer.
+# Upgrade brotli>=1.1.0 over the base conda image's 1.0.9, which breaks
+# httpx2's BrotliDecoder (output_buffer_limit kwarg) on HF Hub downloads.
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt "brotli>=1.1.0"
 
 # Install the prebuilt kernel wheel if stage 1 produced one. Guarded so a failed
 # kernel build degrades speed, never the image.

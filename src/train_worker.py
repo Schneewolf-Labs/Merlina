@@ -71,7 +71,12 @@ from src.model_families import (
 )
 from src.trainer_metrics import extract_extra_metrics, finite_or_none
 from src.model_card import generate_wandb_run_name
-from src.utils import build_grimoire_config, fix_vlm_state_dict_on_disk
+from src.utils import (
+    apply_weight_overlay,
+    build_grimoire_config,
+    copy_aux_tokenizer_files,
+    fix_vlm_state_dict_on_disk,
+)
 from src.checkpoint_policy import (
     resolve_save_steps,
     epoch_end_saves,
@@ -101,6 +106,47 @@ def _detect_is_vlm(model_name: str) -> bool:
     except Exception as e:
         logger.debug(f"Could not auto-detect model type for {model_name}: {e}")
     return False
+
+
+def _build_fsdp_meta_skeleton(
+    auto_model_cls,
+    model_path: str,
+    *,
+    torch_dtype,
+    attn_implementation: str,
+):
+    """Build a zero-RAM ``meta``-device model skeleton for non-zero FSDP ranks.
+
+    Transformers >= 5.x's refactored ``from_pretrained()`` materializes full
+    weights on every rank even when ``FSDP_CPU_RAM_EFFICIENT_LOADING=true``.
+    Using ``accelerate.init_empty_weights()`` keeps all parameters on ``meta``
+    (0 bytes of CPU RAM) while keeping small non-persistent buffers (e.g. RoPE
+    ``inv_freq``) on CPU. ``FSDP(..., sync_module_states=True)`` then
+    broadcasts rank 0's loaded weights (and any weight overlay) to all ranks.
+
+    Returns ``None`` if the checkpoint declares a native ``quantization_config``
+    (which must go through ``from_pretrained`` quantization hooks).
+    """
+    from accelerate import init_empty_weights
+
+    auto_cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    if getattr(auto_cfg, "quantization_config", None) is not None:
+        return None
+    with init_empty_weights():
+        model = auto_model_cls.from_config(
+            auto_cfg,
+            dtype=torch_dtype,
+            attn_implementation=attn_implementation,
+            trust_remote_code=True,
+        )
+    if hasattr(model, "tie_weights"):
+        model.tie_weights()
+    dtype_plan = model._get_dtype_plan(torch_dtype) if hasattr(model, "_get_dtype_plan") else {}
+    if dtype_plan:
+        for mod_name, mod in model.named_modules():
+            if any(pat in mod_name for pat in dtype_plan):
+                mod.to(dtype=torch.float32)
+    return model
 
 
 def _get_auto_model_class(model_name: str, model_type: str = "auto"):
@@ -543,20 +589,73 @@ def run_worker(args):
         model_type = getattr(config, "model_type", "auto")
         auto_model_cls, is_vlm = _get_auto_model_class(model_path, model_type)
 
-        # KEY FIX: In DDP mode, each process loads the full model on its own GPU.
-        # device_map="auto" would spread across GPUs, breaking DDP.
-        device_map = {"": local_rank}
-        logger.info(f"Loading model on device cuda:{local_rank} (DDP mode)")
-
-        model = auto_model_cls.from_pretrained(
-            model_path,
-            **build_model_load_kwargs(
-                attn_implementation=attn_implementation,
-                device_map=device_map,
-                torch_dtype=torch_dtype,
-                bnb_config=bnb_config,
-            ),
+        is_fsdp = (
+            getattr(config, "multi_gpu_strategy", "auto") == "fsdp"
+            or os.environ.get("ACCELERATE_USE_FSDP", "").lower() == "true"
         )
+        if is_fsdp:
+            # Avoid transformers 5.x auto-downloading/mutating Hub kernels inside
+            # model.train() after FSDP has already wrapped layers across ranks.
+            os.environ.setdefault("USE_HUB_KERNELS", "0")
+            # Initialize torch.distributed via Accelerate's PartialState BEFORE
+            # from_pretrained() so transformers' is_fsdp_enabled() returns True
+            # and fsdp_cpu_ram_efficient_loading loads weights only on local rank 0
+            # (leaving non-zero ranks on meta device until sync_module_states).
+            from accelerate import PartialState
+            PartialState()
+            # Under FSDP, load on CPU with low_cpu_mem_usage=True (and let
+            # transformers/accelerate handle cpu_ram_efficient_loading +
+            # sync_module_states). Pinning the full model onto every GPU here
+            # would OOM before FSDP can shard it.
+            device_map = None
+            logger.info(f"Loading model on CPU for FSDP sharding (local_rank={local_rank})")
+        else:
+            # KEY FIX: In DDP mode, each process loads the full model on its own GPU.
+            # device_map="auto" would spread across GPUs, breaking DDP.
+            device_map = {"": local_rank}
+            logger.info(f"Loading model on device cuda:{local_rank} (DDP mode)")
+
+        fsdp_cpu_efficient = (
+            is_fsdp
+            and bnb_config is None
+            and os.environ.get("FSDP_CPU_RAM_EFFICIENT_LOADING", "").lower() in ("1", "true", "yes")
+        )
+        model = None
+        if fsdp_cpu_efficient and global_rank != 0:
+            try:
+                model = _build_fsdp_meta_skeleton(
+                    auto_model_cls,
+                    model_path,
+                    torch_dtype=torch_dtype,
+                    attn_implementation=attn_implementation,
+                )
+                if model is not None:
+                    logger.warning(
+                        "FSDP CPU-RAM-efficient loading: initialized meta skeleton on rank=%d "
+                        "(0 B weight RAM; rank 0 will broadcast weights via sync_module_states)",
+                        global_rank,
+                    )
+            except Exception as e:
+                logger.warning(
+                    "FSDP meta skeleton init failed on rank=%d (%s); falling back to from_pretrained",
+                    global_rank,
+                    e,
+                )
+                model = None
+
+        if model is None:
+            model = auto_model_cls.from_pretrained(
+                model_path,
+                **build_model_load_kwargs(
+                    attn_implementation=attn_implementation,
+                    device_map=device_map,
+                    torch_dtype=torch_dtype,
+                    bnb_config=bnb_config,
+                ),
+            )
+
+        if getattr(config, "weight_overlay", None):
+            apply_weight_overlay(model, config.weight_overlay)
 
         # LoRA setup
         peft_config = None
@@ -838,6 +937,7 @@ def run_worker(args):
             lr_scheduler=config.lr_scheduler_type,
             disable_dropout=(training_mode in PREFERENCE_MODES or training_mode == "kto"),
             use_liger=config.use_liger,
+            freeze_modules=getattr(config, "freeze_modules", None),
             neftune_alpha=config.neftune_alpha,
             logging_steps=config.logging_steps,
             eval_steps=eval_steps,
@@ -900,27 +1000,32 @@ def run_worker(args):
 
         was_stopped = trainer.stopped_early
 
-        # ---- Save model (rank 0 only) ----
+        # ---- Save model (collective across all ranks; rank 0 writes files) ----
+        if is_main and job_manager:
+            job_manager.update_job(args.job_id, status="saving", progress=0.9)
+
+        # Embed chat template if needed before saving tokenizer
+        format_type = config.dataset.format.format_type
+        has_template = (
+            (hasattr(tokenizer, "chat_template") and tokenizer.chat_template is not None)
+            or has_chat_encoder(tokenizer)
+        )
+        if not has_template and format_type != "tokenizer":
+            chat_template = get_chat_template_for_format(format_type)
+            if chat_template:
+                tokenizer.chat_template = chat_template
+
+        final_output_dir = f"./models/{config.output_name}"
+        # Must run on ALL ranks: grimoire's save_model() executes distributed
+        # barriers and (under FSDP) collective state-dict gathering before
+        # rank 0 writes the checkpoint to disk.
+        trainer.save_model(final_output_dir)
+
         if is_main:
-            if job_manager:
-                job_manager.update_job(args.job_id, status="saving", progress=0.9)
-
-            # Embed chat template if needed
-            format_type = config.dataset.format.format_type
-            has_template = (
-                (hasattr(tokenizer, "chat_template") and tokenizer.chat_template is not None)
-                or has_chat_encoder(tokenizer)
-            )
-            if not has_template and format_type != "tokenizer":
-                chat_template = get_chat_template_for_format(format_type)
-                if chat_template:
-                    tokenizer.chat_template = chat_template
-
-            final_output_dir = f"./models/{config.output_name}"
-            trainer.save_model(final_output_dir)
-            if is_main and is_store_ref(config.base_model):
+            copy_aux_tokenizer_files(model_path, final_output_dir)
+            if is_store_ref(config.base_model):
                 restore_adapter_base_ref(final_output_dir, config.base_model)
-            if is_main and run_provenance is not None:
+            if run_provenance is not None:
                 from src.provenance import write_provenance
                 write_provenance(final_output_dir, run_provenance)
 
