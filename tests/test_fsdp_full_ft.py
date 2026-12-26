@@ -213,6 +213,56 @@ class TestConfigAndUtils:
         assert not (hub / "models--Qwen--Qwen4-35B-A3B").exists()
         assert ds_dir.exists()
 
+    def test_worker_push_dir_to_hub_honors_hf_namespace(self, tmp_path):
+        import types
+        from src.remote.worker_entry import _push_dir_to_hub
+
+        calls = {}
+
+        class _FakeRepoUrl:
+            def __init__(self, repo_id):
+                self.repo_id = repo_id
+
+        class _FakeHfApi:
+            def __init__(self, token=None):
+                calls["token"] = token
+
+            def create_repo(self, repo_id, private=True, exist_ok=True):
+                calls["create_repo"] = (repo_id, private, exist_ok)
+                return _FakeRepoUrl(repo_id if "/" in repo_id else f"user/{repo_id}")
+
+            def upload_folder(self, folder_path, repo_id, commit_message=""):
+                calls["upload_folder"] = (folder_path, repo_id)
+
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_hf.HfApi = _FakeHfApi
+
+        out_dir = tmp_path / "model"
+        out_dir.mkdir()
+        with patch.dict(sys.modules, {"huggingface_hub": fake_hf}):
+            full_id = _push_dir_to_hub(
+                out_dir,
+                {
+                    "output_name": "Kintsugi-v2-Base-35B-A3B-s1",
+                    "hf_namespace": "schneewolflabs",
+                    "hf_hub_private": True,
+                    "hf_token": "tok_test",
+                },
+            )
+        assert full_id == "schneewolflabs/Kintsugi-v2-Base-35B-A3B-s1"
+        assert calls["create_repo"] == ("schneewolflabs/Kintsugi-v2-Base-35B-A3B-s1", True, True)
+        assert calls["upload_folder"] == (str(out_dir), "schneewolflabs/Kintsugi-v2-Base-35B-A3B-s1")
+
+        # Bare name with no hf_namespace still resolves to create_repo's returned owner/repo
+        calls.clear()
+        with patch.dict(sys.modules, {"huggingface_hub": fake_hf}):
+            full_id2 = _push_dir_to_hub(
+                out_dir,
+                {"output_name": "bare-model", "hf_hub_private": True, "hf_token": "tok_test"},
+            )
+        assert full_id2 == "user/bare-model"
+        assert calls["upload_folder"] == (str(out_dir), "user/bare-model")
+
     def test_write_fsdp_accelerate_config_valid_yaml(self, tmp_path):
         p_auto = _write_fsdp_accelerate_config(str(tmp_path), num_gpus=4, mixed_precision="bf16")
         loaded = yaml.safe_load(Path(p_auto).read_text())

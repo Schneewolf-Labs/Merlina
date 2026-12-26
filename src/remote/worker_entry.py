@@ -264,7 +264,13 @@ def _cleanup_hf_model_cache_after_full_ft(hf_home: Optional[Path] = None) -> int
     """
     import shutil
 
-    root = hf_home or Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
+    if hf_home is None:
+        env_home = os.environ.get("HF_HOME")
+        if not env_home:
+            return 0
+        root = Path(env_home)
+    else:
+        root = hf_home
     hub_dir = root / "hub"
     if not hub_dir.is_dir():
         return 0
@@ -282,6 +288,35 @@ def _cleanup_hf_model_cache_after_full_ft(hf_home: Optional[Path] = None) -> int
         except Exception as exc:
             logger.warning("Could not clean up HF cache %s: %s", entry, exc)
     return reclaimed
+
+
+def _push_dir_to_hub(local_dir: Path, config_dict: Dict[str, Any]) -> str:
+    """Create the target Hub repo (honoring ``hf_namespace``) and upload ``local_dir``.
+
+    Returns the authoritative fully-qualified ``owner/repo`` id.
+    """
+    from huggingface_hub import HfApi
+    from src.hf_namespaces import resolve_hub_repo_id
+
+    token = config_dict.get("hf_token") or os.environ.get("HF_TOKEN")
+    api = HfApi(token=token)
+    requested_repo_id = resolve_hub_repo_id(
+        config_dict["output_name"],
+        config_dict.get("hf_namespace"),
+    )
+    repo_url = api.create_repo(
+        requested_repo_id,
+        private=config_dict.get("hf_hub_private", True),
+        exist_ok=True,
+    )
+    returned_id = getattr(repo_url, "repo_id", None)
+    full_repo_id = returned_id if isinstance(returned_id, str) and returned_id else requested_repo_id
+    api.upload_folder(
+        folder_path=str(local_dir),
+        repo_id=full_repo_id,
+        commit_message="Upload from Merlina remote run",
+    )
+    return full_repo_id
 
 
 def _run_train_with_inputs(payload, runtime_config, job_manager, state):
@@ -323,16 +358,8 @@ def _run_train_with_inputs(payload, runtime_config, job_manager, state):
             store.push_dir(output_dir, artifact)
             state.add_artifact(artifact)
     if payload.get("direct_push_to_hub"):
-        from huggingface_hub import HfApi
-        config_dict = payload["config"]
-        token = config_dict.get("hf_token") or os.environ.get("HF_TOKEN")
-        api = HfApi(token=token)
-        repo_id = config_dict["output_name"]
-        api.create_repo(repo_id, private=config_dict.get("hf_hub_private", True),
-                        exist_ok=True)
-        api.upload_folder(folder_path=str(output_dir), repo_id=repo_id,
-                          commit_message="Upload from Merlina remote run")
-        state.add_artifact(f"hub:{repo_id}")
+        full_repo_id = _push_dir_to_hub(output_dir, payload["config"])
+        state.add_artifact(f"hub:{full_repo_id}")
     if payload.get("publish_store"):
         from src.store_publish import publish_to_store
         config_dict = payload["config"]
@@ -369,15 +396,8 @@ def run_merge_stage(payload: Dict[str, Any], job_manager: JobManager,
     if config_dict.get("push_to_hub"):
         # Publish straight to the user's target repo — re-shipping a merged
         # model through the artifact store would double the upload.
-        from huggingface_hub import HfApi
-        token = config_dict.get("hf_token") or os.environ.get("HF_TOKEN")
-        api = HfApi(token=token)
-        repo_id = config_dict["output_name"]
-        api.create_repo(repo_id, private=config_dict.get("hf_hub_private", True),
-                        exist_ok=True)
-        api.upload_folder(folder_path=str(merged_dir), repo_id=repo_id,
-                          commit_message="Upload from Merlina remote run")
-        state.add_artifact(f"hub:{repo_id}")
+        full_repo_id = _push_dir_to_hub(merged_dir, config_dict)
+        state.add_artifact(f"hub:{full_repo_id}")
     else:
         for artifact in payload.get("artifacts_out") or ["merged"]:
             store.push_dir(merged_dir, artifact)

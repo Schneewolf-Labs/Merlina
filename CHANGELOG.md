@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.2] - 2026-12-25
+
+### Fixed
+
+- **Remote Hub upload namespace resolution (`src/remote/worker_entry.py`, `src/remote/orchestrator.py`).**
+  Remote full-FT direct uploads, remote merge uploads, and control-plane Hub publishes now resolve
+  `hf_namespace` via `resolve_hub_repo_id()` and pass `create_repo()`'s authoritative `owner/repo`
+  id into `upload_folder()`, fixing HTTP 404 failures when `output_name` is a bare model name.
+- **Remote worker `HF_TOKEN` forwarding (`src/remote/orchestrator.py`).** `_worker_env()` now
+  falls back to the server's configured `HF_TOKEN` via `resolve_hf_token()` when `config.hf_token`
+  is omitted on a request.
+
 ## [3.2.1] - 2026-12-25
 
 ### Added

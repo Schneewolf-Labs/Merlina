@@ -217,6 +217,7 @@ def run_training_remote(
             _publish_dir_to_hub(
                 output_dir,
                 repo_id=config.output_name,
+                namespace=getattr(config, "hf_namespace", None),
                 token=config.hf_token,
                 private=getattr(config, "hf_hub_private", True),
             )
@@ -600,8 +601,10 @@ def _worker_env(payload: dict, token: str, config: Any) -> dict:
         JOB_ENV_VAR: base64.b64encode(json.dumps(payload).encode()).decode(),
         TOKEN_ENV_VAR: token,
     }
-    if config.hf_token:
-        env["HF_TOKEN"] = config.hf_token
+    from config import resolve_hf_token
+    hf_tok = resolve_hf_token(config.hf_token)
+    if hf_tok:
+        env["HF_TOKEN"] = hf_tok
     wandb_key = getattr(config, "wandb_key", None)
     if wandb_key:
         env["WANDB_API_KEY"] = wandb_key
@@ -1016,6 +1019,7 @@ def _run_local_merge(config: Any, adapter_dir: Path) -> Path:
         _publish_dir_to_hub(
             merged_dir,
             repo_id=config.output_name,
+            namespace=getattr(config, "hf_namespace", None),
             token=config.hf_token,
             private=getattr(config, "hf_hub_private", True),
         )
@@ -1023,13 +1027,21 @@ def _run_local_merge(config: Any, adapter_dir: Path) -> Path:
 
 
 def _publish_dir_to_hub(local_dir: Path, *, repo_id: str,
-                        token: Optional[str], private: bool) -> None:
+                        token: Optional[str], private: bool,
+                        namespace: Optional[str] = None) -> None:
     from huggingface_hub import HfApi
-    api = HfApi(token=token)
-    api.create_repo(repo_id, private=private, exist_ok=True)
-    api.upload_folder(folder_path=str(local_dir), repo_id=repo_id,
+    from src.hf_namespaces import resolve_hub_repo_id
+    from config import resolve_hf_token
+
+    resolved_token = resolve_hf_token(token)
+    api = HfApi(token=resolved_token)
+    requested_repo_id = resolve_hub_repo_id(repo_id, namespace)
+    repo_url = api.create_repo(requested_repo_id, private=private, exist_ok=True)
+    returned_id = getattr(repo_url, "repo_id", None)
+    full_repo_id = returned_id if isinstance(returned_id, str) and returned_id else requested_repo_id
+    api.upload_folder(folder_path=str(local_dir), repo_id=full_repo_id,
                       commit_message="Upload from Merlina remote run")
-    logger.info("Published %s to https://huggingface.co/%s", local_dir, repo_id)
+    logger.info("Published %s to https://huggingface.co/%s", local_dir, full_repo_id)
 
 
 def _default_store(config: Any, job_id: str) -> ArtifactStore:
