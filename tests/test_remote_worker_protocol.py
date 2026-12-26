@@ -198,5 +198,87 @@ class TestMergeStagePublishing:
         assert artifacts == ["merged"]
 
 
+class TestPushRetry:
+    """The instance holds the only copy of the weights until a push lands."""
+
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        from types import SimpleNamespace
+        from src.remote import worker_entry
+        fake = SimpleNamespace(now=0.0, on_sleep=None)
+
+        def sleep(seconds):
+            fake.now += seconds
+            if fake.on_sleep:
+                fake.on_sleep()
+        monkeypatch.setattr(worker_entry, "time",
+                            SimpleNamespace(monotonic=lambda: fake.now, sleep=sleep))
+        return fake
+
+    def _push(self, job_manager, state, outcomes, hold_hours):
+        from src.remote.worker_entry import _push_with_retry
+        attempts = []
+
+        def push():
+            attempts.append(state.snapshot()["push_error"])
+            if len(attempts) <= outcomes:
+                raise RuntimeError("403 quota exceeded")
+            return "ok"
+        return attempts, lambda: _push_with_retry(
+            push, "artifact 'adapter'", {"job_id": "job_1", "upload_hold_hours": hold_hours},
+            job_manager, state)
+
+    def test_blip_is_retried_without_raising_an_alarm(self, job_manager, clock):
+        state = WorkerState("job_1", "train")
+        attempts, go = self._push(job_manager, state, 2, hold_hours=2)
+        assert go() == "ok"
+        assert attempts == [None, None, None]
+
+    def test_hold_reports_error_then_recovers(self, job_manager, clock):
+        state = WorkerState("job_1", "train")
+        attempts, go = self._push(job_manager, state, 8, hold_hours=2)
+        assert go() == "ok"
+        assert "403 quota exceeded" in attempts[-1]
+        assert state.snapshot()["push_error"] is None
+
+    def test_gives_up_when_the_window_closes(self, job_manager, clock):
+        _, go = self._push(job_manager, WorkerState("job_1", "train"), 10_000, hold_hours=2)
+        with pytest.raises(RuntimeError, match="Training finished.*403 quota"):
+            go()
+        assert 7200 <= clock.now <= 7200 + 255
+
+    def test_zero_hours_only_does_quick_retries(self, job_manager, clock):
+        attempts, go = self._push(job_manager, WorkerState("job_1", "train"), 10_000, hold_hours=0)
+        with pytest.raises(RuntimeError):
+            go()
+        assert len(attempts) == 4
+
+    def test_stop_during_hold_gives_up(self, job_manager, clock):
+        job_manager.create_job("job_1", {})
+
+        def stop_later():
+            if clock.now > 1000:
+                job_manager.request_stop("job_1")
+        clock.on_sleep = stop_later
+        _, go = self._push(job_manager, WorkerState("job_1", "train"), 10_000, hold_hours=2)
+        with pytest.raises(RuntimeError, match="stopped"):
+            go()
+        assert clock.now < 1100
+
+    def test_merge_stage_push_is_retried(self, tmp_path, monkeypatch, job_manager, clock):
+        from src.remote.artifacts import LocalArtifactStore
+        real, failures = LocalArtifactStore.push_dir, []
+
+        def flaky(self, local_dir, name):
+            if name == "merged" and not failures:
+                failures.append(name)
+                raise RuntimeError("503")
+            return real(self, local_dir, name)
+        monkeypatch.setattr(LocalArtifactStore, "push_dir", flaky)
+        store, _, artifacts = TestMergeStagePublishing()._run(tmp_path, monkeypatch, job_manager, False)
+        assert failures and store.exists("merged")
+        assert artifacts == ["merged"]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

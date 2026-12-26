@@ -98,7 +98,15 @@ choice: the trained adapter is a few GB, while merged weights would be
 - Instances are **always terminated** when the run ends, fails, or is
   stopped (set `remote.keep_instance_on_failure: true` to keep a failed
   instance for debugging — it keeps billing until *you* kill it).
-- `max_runtime_hours` (default 48) hard-caps the run.
+- **Failed uploads don't throw away the run.** If pushing the trained weights
+  off the instance fails, the worker retries a few times, then keeps the
+  instance and tries again every 5 minutes for up to `upload_hold_hours`
+  (default 2). The job shows an upload error meanwhile, so you can free up Hub
+  quota or wait out an outage. The instance bills while it is held; stop the
+  job to give up early, or set `upload_hold_hours: 0` to never hold. After that
+  the instance is terminated and unpushed weights are lost. Restarting Merlina
+  during the hold also ends the run.
+- `max_runtime_hours` (default 48) hard-caps the run, including any upload hold.
 - `max_cost_per_hr` rejects instance picks above your budget.
 - The worker's status endpoint is token-authenticated; provider proxy
   URLs alone aren't enough to read or control your run.

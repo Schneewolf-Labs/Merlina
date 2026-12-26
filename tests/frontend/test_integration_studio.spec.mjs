@@ -161,6 +161,20 @@ test.describe('Studio workflow', () => {
             await expect(page.locator(alert)).toBeVisible();
         });
 
+        test('a remote push that is still retrying is flagged, and again if it is lost', async ({ page }) => {
+            jobs = { a: { status: 'uploading', progress: 0.9, name: 'one', upload_error: '403 quota' } };
+            await page.goto('/');
+            await expect(page.locator(chip)).toHaveText('1');
+            await expect(page.locator(alert)).toBeVisible();
+            await page.locator('[data-section="jobs-section"]').click();
+            await expect(page.locator(alert)).toBeHidden();
+
+            await page.locator('[data-section="model-section"]').click();
+            jobs.a = { ...jobs.a, status: 'failed' };
+            await page.clock.runFor(6000);
+            await expect(page.locator(alert)).toBeVisible();
+        });
+
         test('a job modal that was dismissed does not count as seeing the failure', async ({ page }) => {
             jobs = { a: { status: 'training', progress: 0.4, name: 'one' } };
             await page.goto('/#jobs-section');

@@ -8,8 +8,18 @@ const NOT_RUNNING = new Set(['queued', 'completed', 'failed', 'stopped', 'cancel
 
 const isRunning = status => !NOT_RUNNING.has(status);
 
-/** A run that trained fine but never reached the Hub is still `completed`. */
-const uploadFailed = job => Boolean(job.upload_error) && !isRunning(job.status);
+/**
+ * An upload error isn't a status: a run that trained fine but never reached
+ * the Hub is `completed`, and a remote run retrying its push is `uploading`.
+ * The server clears the error when a retry starts or succeeds.
+ */
+const uploadFailed = job => Boolean(job.upload_error);
+
+// Separate keys, so seeing "upload failing" doesn't hide a later "failed".
+const failureKey = (id, job) => {
+    if (job.status === 'failed') return id;
+    return uploadFailed(job) ? `${id}:upload` : null;
+};
 
 /**
  * Tracks job statuses and mirrors them into the sidebar.
@@ -44,12 +54,14 @@ class JobIndicator {
     summarize() {
         const jobs = [...this.jobs.values()];
         const failed = [...this.jobs]
-            .filter(([, job]) => job.status === 'failed' || uploadFailed(job))
-            .map(([id]) => id);
+            .map(([id, job]) => ({ id, key: failureKey(id, job) }))
+            .filter(({ key }) => key !== null);
         const previouslySeen = this._loadSeen();
         // Keeping only jobs that are still failed bounds the list, and lets a
         // job that recovers and then fails again raise the mark again.
-        const seen = failed.filter(id => previouslySeen.includes(id) || this.isViewing(id));
+        const seen = failed
+            .filter(({ id, key }) => previouslySeen.includes(key) || this.isViewing(id))
+            .map(({ key }) => key);
         this._saveSeen(seen, previouslySeen);
         return {
             running: jobs.filter(job => isRunning(job.status)).length,

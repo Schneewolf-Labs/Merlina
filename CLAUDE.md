@@ -605,7 +605,10 @@ no form UI yet — `form_config.js` emits `remote: null`).
   machines/providers.
 - `providers/` — `ComputeProvider` ABC + `RunPodProvider` (REST API v2
   for pods and the GPU catalog; v1 and GraphQL are retired; defensive parsing). Termination is idempotent and always attempted in a
-  `finally` (opt-out: `remote.keep_instance_on_failure`).
+  `finally` (opt-out: `remote.keep_instance_on_failure`). A failing artifact
+  push is retried *by the worker* (`worker_entry._push_with_retry`), which holds
+  the instance for up to `remote.upload_hold_hours` while the controller stays
+  in charge; `push_error` in `/status` is mirrored to the job's `upload_error`.
 - `providers/tinker.py` — Tinker (Thinking Machines Lab) is a hosted LoRA
   API, not an instance rental, so it does **not** go through the
   orchestrator: `_make_training_callback` routes `remote.provider="tinker"`

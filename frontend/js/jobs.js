@@ -547,8 +547,10 @@ class JobManager {
 
         // Show upload error warning if present
         const uploadErrorEl = document.getElementById('upload-error-message');
-        if (uploadErrorEl) {
-            if (status.upload_error && status.status === 'completed') {
+        // WebSocket updates don't carry upload_error; keep what's shown while uploading.
+        const uploadErrorUnknown = status.upload_error === undefined && status.status === 'uploading';
+        if (uploadErrorEl && !uploadErrorUnknown) {
+            if (status.upload_error) {
                 uploadErrorEl.textContent = `Upload failed: ${status.upload_error}`;
                 uploadErrorEl.style.display = 'block';
             } else {

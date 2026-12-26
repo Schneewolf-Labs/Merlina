@@ -40,6 +40,7 @@ from .spec import InstanceSpec, RemotePlan, StagePlan
 from .worker_client import (
     SERVE_PORT,
     STATE_FAILED,
+    STATE_PUSHING,
     STATE_SERVING,
     WORKER_PORT,
     HttpWorkerClient,
@@ -55,6 +56,7 @@ DEFAULT_WORKER_IMAGE = "ghcr.io/schneewolf-labs/merlina:latest"
 DEFAULT_POLL_INTERVAL_S = 10.0
 DEFAULT_BOOT_TIMEOUT_MIN = 30.0
 DEFAULT_STOP_GRACE_MIN = 15.0
+DEFAULT_UPLOAD_HOLD_HOURS = 2.0
 DEFAULT_STATUS_ERROR_TOLERANCE_MIN = 10.0
 
 # Merge instances need RAM/disk, not GPU horsepower. Until CPU-instance
@@ -429,6 +431,7 @@ def _poll_stage_to_completion(*, client, stage, job_id, job_manager, event_loop,
     since_step = 0
     stop_sent_at: Optional[float] = None
     unreachable_since: Optional[float] = None
+    push_error: Optional[str] = None
 
     while True:
         tick()
@@ -460,6 +463,14 @@ def _poll_stage_to_completion(*, client, stage, job_id, job_manager, event_loop,
 
         if mirror_job_fields:
             since_step = _mirror_status(status, job_id, job_manager, event_loop, since_step)
+
+        if status.push_error != push_error:
+            # The worker is holding the instance to retry a failing push (or
+            # just got through). Surface it now, while it can still be fixed.
+            push_error = status.push_error
+            if push_error:
+                logger.error("Job %s: remote push failing: %s", job_id, push_error)
+            job_manager.update_job(job_id, upload_error=push_error or "")
 
         if status.state == STATE_FAILED:
             raise RemoteStageError(
@@ -515,11 +526,15 @@ def _mirror_status(status, job_id, job_manager, event_loop, since_step) -> int:
     # lifecycle (we still have stages to run after the worker finishes).
     if update.get("status") in ("completed", "failed", "stopped"):
         update.pop("status")
+        if status.state == STATE_PUSHING:
+            update["status"] = "uploading"
     if update:
         job_manager.update_job(job_id, **update)
         _send_ws(event_loop, websocket_manager.send_status_update(
             job_id=job_id,
-            status=update.get("status", job_fields.get("status", "training")),
+            # Not the worker's own terminal status: clients would read it as
+            # the whole run being over.
+            status=update.get("status") or getattr(job_manager.get_job(job_id), "status", "training"),
             progress=job_fields.get("progress"),
             current_step=job_fields.get("current_step"),
             total_steps=job_fields.get("total_steps"),
@@ -575,6 +590,8 @@ def _stage_payload(job_id: str, stage: StagePlan, config: Any, store: ArtifactSt
         "artifact_store": store.describe(),
         "artifacts_in": stage.artifacts_in,
         "artifacts_out": stage.artifacts_out,
+        "upload_hold_hours": getattr(getattr(config, "remote", None), "upload_hold_hours",
+                                     DEFAULT_UPLOAD_HOLD_HOURS),
     }
     if stage.name == "train" and is_full_ft and wants_hub:
         payload["direct_push_to_hub"] = True
