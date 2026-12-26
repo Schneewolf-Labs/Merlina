@@ -392,7 +392,11 @@ def estimate_disk_gb(
         weights_gb = (specs.total_params_b or 1.0) * BYTES_PER_PARAM_BF16
 
     base_overhead = 30.0  # container image, pip cache, datasets, logs
-    if merge_stage or full_finetune:
+    if full_finetune:
+        # Full fine-tuning holds base weights in HF cache + full saved checkpoint
+        # + HF/xet download/upload staging chunks simultaneously.
+        return round(weights_gb * 3.2 + 40.0, 0)
+    if merge_stage:
         return round(weights_gb * 2.3 + base_overhead, 0)
     # Training keeps the HF download + adapter checkpoints (small)
     return round(weights_gb * 1.1 + 10.0 + base_overhead, 0)

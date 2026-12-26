@@ -159,11 +159,59 @@ class TestConfigAndUtils:
         src = tmp_path / "base_model"
         (src / "tokenizer-compat").mkdir(parents=True)
         (src / "tokenizer-compat" / "chat_template.jinja").write_text("{{ messages }}")
+        (src / "preprocessor_config.json").write_text('{"size": 224}')
+        (src / "processing_qwen4.py").write_text("# processor")
         dst = tmp_path / "saved_model"
         dst.mkdir()
+        # Existing files must not be overwritten
+        (dst / "preprocessor_config.json").write_text('{"size": 512}')
 
         copy_aux_tokenizer_files(str(src), str(dst))
         assert (dst / "tokenizer-compat" / "chat_template.jinja").read_text() == "{{ messages }}"
+        assert (dst / "processing_qwen4.py").read_text() == "# processor"
+        assert (dst / "preprocessor_config.json").read_text() == '{"size": 512}'
+
+    def test_copy_aux_tokenizer_files_hf_fallback(self, tmp_path):
+        import types
+        cached_empty = tmp_path / "cached_empty"
+        cached_empty.mkdir()
+        fetched = tmp_path / "fetched"
+        (fetched / "tokenizer-compat").mkdir(parents=True)
+        (fetched / "tokenizer-compat" / "chat_template.jinja").write_text("jinja")
+        (fetched / "processor_config.json").write_text("{}")
+        dst = tmp_path / "out"
+        dst.mkdir()
+
+        calls = []
+
+        def fake_snapshot(repo_id, allow_patterns=None, local_files_only=False):
+            calls.append((repo_id, local_files_only))
+            return str(cached_empty if local_files_only else fetched)
+
+        fake_hf = types.ModuleType("huggingface_hub")
+        fake_hf.snapshot_download = fake_snapshot
+        with patch.dict(sys.modules, {"huggingface_hub": fake_hf}):
+            copy_aux_tokenizer_files("Qwen/Qwen4-35B-A3B", str(dst))
+
+        assert calls == [("Qwen/Qwen4-35B-A3B", True), ("Qwen/Qwen4-35B-A3B", False)]
+        assert (dst / "tokenizer-compat" / "chat_template.jinja").read_text() == "jinja"
+        assert (dst / "processor_config.json").read_text() == "{}"
+
+    def test_cleanup_hf_model_cache_after_full_ft(self, tmp_path):
+        from src.remote.worker_entry import _cleanup_hf_model_cache_after_full_ft
+
+        hub = tmp_path / "hub"
+        model_dir = hub / "models--Qwen--Qwen4-35B-A3B" / "blobs"
+        model_dir.mkdir(parents=True)
+        (model_dir / "shard.bin").write_bytes(b"x" * 1024)
+        ds_dir = hub / "datasets--schneewolflabs--test"
+        ds_dir.mkdir(parents=True)
+        (ds_dir / "data.parquet").write_bytes(b"y" * 128)
+
+        reclaimed = _cleanup_hf_model_cache_after_full_ft(hf_home=tmp_path)
+        assert reclaimed == 1024
+        assert not (hub / "models--Qwen--Qwen4-35B-A3B").exists()
+        assert ds_dir.exists()
 
     def test_write_fsdp_accelerate_config_valid_yaml(self, tmp_path):
         p_auto = _write_fsdp_accelerate_config(str(tmp_path), num_gpus=4, mixed_precision="bf16")

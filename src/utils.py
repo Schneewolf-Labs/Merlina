@@ -463,12 +463,22 @@ def apply_weight_overlay(model: torch.nn.Module, overlay_path: str) -> int:
 
 
 def copy_aux_tokenizer_files(model_path: str, output_dir: str) -> None:
-    """Preserve auxiliary tokenizer directories (e.g. ``tokenizer-compat/``) on save.
+    """Preserve auxiliary tokenizer and processor files (e.g. ``tokenizer-compat/``) on save.
 
-    Some model families ship companion tokenizer compatibility files alongside
-    their checkpoint that ``tokenizer.save_pretrained()`` does not copy.
+    Some model families (such as Qwen4) ship companion tokenizer compatibility
+    directories and multimodal processor configs/modules alongside their
+    checkpoint that ``tokenizer.save_pretrained()`` does not copy.
     """
+    import fnmatch
     import shutil
+
+    companion_patterns = (
+        "preprocessor_config.json",
+        "processor_config.json",
+        "video_preprocessor_config.json",
+        "processing_*.py",
+    )
+    allow_patterns = ["tokenizer-compat/*", *companion_patterns]
 
     src_root = None
     if os.path.isdir(model_path):
@@ -476,13 +486,40 @@ def copy_aux_tokenizer_files(model_path: str, output_dir: str) -> None:
     else:
         try:
             from huggingface_hub import snapshot_download
-            src_root = snapshot_download(
-                model_path,
-                allow_patterns=["tokenizer-compat/*"],
-                local_files_only=True,
+            try:
+                src_root = snapshot_download(
+                    model_path,
+                    allow_patterns=allow_patterns,
+                    local_files_only=True,
+                )
+            except Exception:
+                src_root = None
+
+            # Fresh remote workers often download only weights + tokenizer files
+            # via AutoModel/AutoTokenizer, omitting tokenizer-compat/ and VLM
+            # processor configs from the local cache. Fetch those small text
+            # files on demand (best-effort; offline runs simply skip).
+            has_any_aux = bool(
+                src_root
+                and (
+                    os.path.isdir(os.path.join(src_root, "tokenizer-compat"))
+                    or any(
+                        any(fnmatch.fnmatch(fn, pat) for pat in companion_patterns)
+                        for fn in os.listdir(src_root)
+                    )
+                )
             )
+            if not has_any_aux:
+                src_root = snapshot_download(
+                    model_path,
+                    allow_patterns=allow_patterns,
+                    local_files_only=False,
+                )
         except Exception:
             return
+
+    if not src_root or not os.path.isdir(src_root):
+        return
 
     compat_src = os.path.join(src_root, "tokenizer-compat")
     if os.path.isdir(compat_src):
@@ -490,3 +527,18 @@ def copy_aux_tokenizer_files(model_path: str, output_dir: str) -> None:
         if not os.path.exists(compat_dst):
             shutil.copytree(compat_src, compat_dst)
             logger.info("Preserved tokenizer-compat/ from %s into %s", model_path, output_dir)
+
+    copied_companion = []
+    for entry in sorted(os.listdir(src_root)):
+        if not any(fnmatch.fnmatch(entry, pat) for pat in companion_patterns):
+            continue
+        src_file = os.path.join(src_root, entry)
+        dst_file = os.path.join(output_dir, entry)
+        if os.path.isfile(src_file) and not os.path.exists(dst_file):
+            shutil.copy2(src_file, dst_file)
+            copied_companion.append(entry)
+    if copied_companion:
+        logger.info(
+            "Preserved auxiliary processor file(s) from %s into %s: %s",
+            model_path, output_dir, ", ".join(copied_companion),
+        )

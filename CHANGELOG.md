@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.1] - 2026-12-25
+
+### Added
+
+- **Qwen4 tokenizer dependencies (`requirements.txt`, `pyproject.toml`).** Adds `tiktoken>=0.7.0`
+  and `xgrammar>=0.1.0` so custom `tiktoken`-backed tokenizers (including `Qwen/Qwen4-35B-A3B`)
+  load cleanly inside the Docker image and fresh installs without dynamic-module import failures.
+
+### Fixed
+
+- **Auxiliary tokenizer and VLM processor preservation (`src/utils.py`).** `copy_aux_tokenizer_files()`
+  now fetches `tokenizer-compat/*` and companion processor files (`preprocessor_config.json`,
+  `processor_config.json`, `video_preprocessor_config.json`, `processing_*.py`) from HuggingFace
+  when absent from a fresh worker's local cache, keeping saved full-FT checkpoints self-contained.
+- **Full-FT remote container disk sizing and post-save cache cleanup (`src/remote/sizing.py`,
+  `src/remote/worker_entry.py`).** Increases full-FT container disk headroom (`3.2× weights + 40 GB`)
+  to accommodate base weights, full checkpoint saves, and `hf_xet` staging simultaneously, and
+  reclaims the ephemeral worker's cached base-model downloads (`$HF_HOME/hub/models--*`) after
+  full-FT save before pushing to HuggingFace Hub.
+
 ## [3.2.0] - 2026-12-25
 
 ### Added

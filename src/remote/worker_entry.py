@@ -253,6 +253,37 @@ def run_train_stage(payload: Dict[str, Any], job_manager: JobManager,
         _run_train_with_inputs(payload, runtime_config, job_manager, state)
 
 
+def _cleanup_hf_model_cache_after_full_ft(hf_home: Optional[Path] = None) -> int:
+    """Reclaim cached base-model weights on ephemeral remote workers after full-FT save.
+
+    Full fine-tuning saves a standalone checkpoint into ``./models/<output_name>``
+    and copies any auxiliary tokenizer/processor files during the save phase.
+    Removing the cached base-model downloads under ``$HF_HOME/hub/models--*``
+    before pushing to HuggingFace Hub frees ~1x full model size of scratch disk
+    for ``hf_xet`` upload staging. Best-effort: failures are logged and ignored.
+    """
+    import shutil
+
+    root = hf_home or Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
+    hub_dir = root / "hub"
+    if not hub_dir.is_dir():
+        return 0
+
+    reclaimed = 0
+    for entry in sorted(hub_dir.glob("models--*")):
+        if not entry.is_dir():
+            continue
+        try:
+            size = sum(f.stat().st_size for f in entry.rglob("*") if f.is_file())
+            shutil.rmtree(entry, ignore_errors=False)
+            reclaimed += size
+            logger.info("Reclaimed %.2f GiB from ephemeral HF model cache %s",
+                        size / (1024 ** 3), entry.name)
+        except Exception as exc:
+            logger.warning("Could not clean up HF cache %s: %s", entry, exc)
+    return reclaimed
+
+
 def _run_train_with_inputs(payload, runtime_config, job_manager, state):
     job_id = payload["job_id"]
     config = _load_training_config(runtime_config)
@@ -278,6 +309,9 @@ def _run_train_with_inputs(payload, runtime_config, job_manager, state):
     output_dir = Path("./models") / config.output_name
     if not output_dir.is_dir():
         raise RuntimeError(f"Training finished but no output at {output_dir}")
+
+    if not getattr(config, "use_lora", True):
+        _cleanup_hf_model_cache_after_full_ft()
 
     state.set_state(STATE_PUSHING)
     artifacts_out = payload.get("artifacts_out")
