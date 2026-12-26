@@ -686,6 +686,40 @@ class TestDurableExecution:
         assert RemoteLifecycle(job_manager.db_path).attempts()[0]['state'] == 'failed'
         assert job_manager.get_job('job_1').status == 'failed'
 
+    def test_push_hold_surfaces_error_and_clears_on_recovery(self, job_manager):
+        seen = []
+
+        class Recording(ScriptedWorker):
+            def status(self, since_step=0):
+                job = job_manager.get_job('job_1')
+                seen.append((job.status, job.upload_error))
+                return super().status(since_step)
+
+        store = LocalArtifactStore(Path('store'))
+
+        def push_adapter():
+            Path('src').mkdir()
+            Path('src/adapter_config.json').write_text('{}')
+            store.push_dir(Path('src'), 'adapter')
+        # The worker's own record is already "completed" while it pushes.
+        done = {'status': 'completed', 'progress': 1.0}
+        worker = Recording([
+            WorkerStatus(state=STATE_PUSHING, job=done, push_error='403 quota'),
+            WorkerStatus(state=STATE_PUSHING, job=done, push_error='403 quota'),
+            WorkerStatus(state=STATE_DONE, job=done, artifacts=['adapter']),
+        ], on_done=push_adapter)
+        provider, _, _ = run(make_config(), job_manager, worker=worker, store=store)
+        assert seen[1] == ('uploading', '403 quota')
+        job = job_manager.get_job('job_1')
+        assert job.status == 'completed' and not job.upload_error
+        assert provider.terminated == ['inst_1']
+
+    def test_upload_hold_hours_reaches_the_worker(self, job_manager):
+        import base64, json
+        provider, _, _ = run(make_config(remote=make_remote_cfg(upload_hold_hours=5)), job_manager)
+        payload = json.loads(base64.b64decode(provider.provisioned[0].env['MERLINA_REMOTE_JOB_B64']))
+        assert payload['upload_hold_hours'] == 5
+
     def test_in_process_reconciler_leaves_live_controller_alone(self, job_manager):
         """The API's periodic reconciler must not kill a run this process drives."""
         import time

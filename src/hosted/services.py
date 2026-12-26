@@ -77,5 +77,5 @@ def build_execution_config(store, settings, account_id, project_id, job_id):
     clean.update(output_name=f'hosted/{account_id}/{project_id}/{job_id}', use_lora=True,
                  push_to_hub=False, use_wandb=False, trust_remote_code=False)
     clean['remote'] = {'enabled': True, 'provider': 'runpod', 'merge_strategy': 'skip',
-                       'keep_instance_on_failure': False, 'cloud_type': 'secure'}
+                       'keep_instance_on_failure': False, 'upload_hold_hours': 0, 'cloud_type': 'secure'}
     return clean

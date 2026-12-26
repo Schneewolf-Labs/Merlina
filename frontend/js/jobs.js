@@ -2,6 +2,9 @@
 
 import { MerlinaAPI, WebSocketManager, ErrorType } from './api.js';
 import { Toast, Modal, ProgressBar, JobCardRenderer, MetricsDisplay, LossChart } from './ui.js';
+import { JobIndicator } from './job_indicator.js';
+
+const BACKGROUND_REFRESH_MS = 5000;
 
 /**
  * Job Manager - handles job lifecycle and monitoring
@@ -18,6 +21,9 @@ class JobManager {
         this.modal = new Modal('job-modal');
         this.progressBar = new ProgressBar('job-modal');
         this.lossChart = new LossChart('loss-chart');
+        this.indicator = new JobIndicator(jobId => this._isViewingJob(jobId));
+        this._lastJobLoad = 0;
+        this._jobLoadsInFlight = 0;
 
         this.setupEventListeners();
     }
@@ -77,46 +83,101 @@ class JobManager {
     }
 
     /**
-     * Load all jobs from server
+     * Whether the user currently has this job's outcome on screen, either in
+     * the Jobs list or in the open job modal.
      */
-    async loadJobs() {
+    _isViewingJob(jobId) {
+        if (document.hidden) return false;
+        // The modal can close without clearing currentJobId, so check both.
+        if (this.currentJobId === jobId && this.modal.isVisible()) return true;
+        return document.querySelector('.section-nav-btn[data-section="jobs-section"]')
+            ?.getAttribute('aria-current') === 'page';
+    }
+
+    /**
+     * Keep the job list and sidebar indicator current while the page is visible
+     */
+    startBackgroundRefresh() {
+        const refresh = () => {
+            if (!document.hidden) this.loadJobs({ background: true });
+        };
+        setInterval(refresh, BACKGROUND_REFRESH_MS);
+        document.addEventListener('visibilitychange', refresh);
+    }
+
+    /**
+     * The Jobs workspace was opened
+     */
+    onJobsShown() {
+        this.indicator.render();
+        this.loadJobs({ background: true });
+    }
+
+    /**
+     * Load all jobs from server. Background loads stay quiet on errors and
+     * yield to any load already in flight.
+     */
+    async loadJobs({ background = false } = {}) {
+        if (background && this._jobLoadsInFlight > 0) return;
+        const loadId = ++this._lastJobLoad;
+        this._jobLoadsInFlight++;
         try {
             const jobs = await MerlinaAPI.getJobs();
+            // A newer load started meanwhile (e.g. after a delete); let it win.
+            if (loadId !== this._lastJobLoad) return;
+            this._renderJobs(jobs);
+            this.indicator.setJobs(jobs);
+        } catch (error) {
+            if (background) {
+                console.debug('Background job refresh failed:', error.message);
+                return;
+            }
+            console.error('Failed to load jobs:', error);
+            this.toast.error('Failed to load jobs');
+        } finally {
+            this._jobLoadsInFlight--;
+        }
+    }
 
-            const jobsSection = document.getElementById('jobs-section');
-            const jobsContainer = document.getElementById('jobs-container');
+    /**
+     * Render the job list, updating cards in place when the set of jobs is
+     * unchanged so refreshes don't drop focus or interrupt a click.
+     */
+    _renderJobs(jobs) {
+        const jobsContainer = document.getElementById('jobs-container');
+        const jobIds = Object.keys(jobs);
 
-            jobsContainer.innerHTML = '';
+        for (const [jobId, job] of Object.entries(jobs)) {
+            // Update or create local tracking, preserving name from API
+            if (!this.activeJobs[jobId]) {
+                this.activeJobs[jobId] = { name: job.name || jobId };
+            } else if (job.name && this.activeJobs[jobId].name === jobId) {
+                // Update name if we only had the job_id as fallback
+                this.activeJobs[jobId].name = job.name;
+            }
+            this.activeJobs[jobId].status = job.status;
+            this.activeJobs[jobId].progress = job.progress;
+        }
 
-            if (Object.keys(jobs).length > 0) {
-                for (const [jobId, job] of Object.entries(jobs)) {
-                    // Update or create local tracking, preserving name from API
-                    if (!this.activeJobs[jobId]) {
-                        this.activeJobs[jobId] = { name: job.name || jobId };
-                    } else if (job.name && this.activeJobs[jobId].name === jobId) {
-                        // Update name if we only had the job_id as fallback
-                        this.activeJobs[jobId].name = job.name;
-                    }
-                    this.activeJobs[jobId].status = job.status;
-                    this.activeJobs[jobId].progress = job.progress;
-
-                    // Create or update job card
-                    const jobName = this.activeJobs[jobId]?.name || jobId;
-                    const jobCard = JobCardRenderer.create(jobId, job, jobName);
-                    jobsContainer.appendChild(jobCard);
-                }
-            } else {
-                jobsContainer.innerHTML = `<div class="empty-state" id="jobs-empty-state">
+        if (jobIds.length === 0) {
+            if (document.getElementById('jobs-empty-state')) return;
+            jobsContainer.innerHTML = `<div class="empty-state" id="jobs-empty-state">
                     <img src="merlina.png" alt="" width="81" height="90">
                     <h3>Your next creation starts here</h3>
                     <p>When you start a training run, its progress and results will appear here. Let’s put your first recipe together.</p>
                     <button type="button" class="action-button primary-button" data-go-section="model-section">Create a training run <span aria-hidden="true">→</span></button>
                 </div>`;
-            }
-        } catch (error) {
-            console.error('Failed to load jobs:', error);
-            this.toast.error('Failed to load jobs');
+            return;
         }
+
+        const shownIds = Array.from(jobsContainer.querySelectorAll('.job-card'), card => card.dataset.jobId);
+        if (shownIds.length === jobIds.length && shownIds.every((id, index) => id === jobIds[index])) {
+            for (const jobId of jobIds) JobCardRenderer.update(jobId, jobs[jobId]);
+            return;
+        }
+
+        jobsContainer.replaceChildren(...jobIds.map(jobId =>
+            JobCardRenderer.create(jobId, jobs[jobId], this.activeJobs[jobId].name)));
     }
 
     /**
@@ -391,6 +452,8 @@ class JobManager {
      * Update job UI elements
      */
     updateJobUI(status) {
+        this.indicator.updateJob(status.job_id || this.currentJobId, status);
+
         // Update progress bar
         const progressPercent = Math.round((status.progress || 0) * 100);
         this.progressBar.update(progressPercent);
@@ -484,8 +547,10 @@ class JobManager {
 
         // Show upload error warning if present
         const uploadErrorEl = document.getElementById('upload-error-message');
-        if (uploadErrorEl) {
-            if (status.upload_error && status.status === 'completed') {
+        // WebSocket updates don't carry upload_error; keep what's shown while uploading.
+        const uploadErrorUnknown = status.upload_error === undefined && status.status === 'uploading';
+        if (uploadErrorEl && !uploadErrorUnknown) {
+            if (status.upload_error) {
                 uploadErrorEl.textContent = `Upload failed: ${status.upload_error}`;
                 uploadErrorEl.style.display = 'block';
             } else {

@@ -50,6 +50,8 @@ class WorkerStatus:
     """Decoded /status response."""
     state: str = STATE_STARTING
     error: Optional[str] = None
+    # Set while the worker holds the instance to retry a failing push.
+    push_error: Optional[str] = None
     job: Dict[str, Any] = field(default_factory=dict)      # mirrored JobRecord fields
     new_metrics: List[Dict[str, Any]] = field(default_factory=list)
     artifacts: List[str] = field(default_factory=list)
@@ -66,6 +68,7 @@ class WorkerStatus:
         return cls(
             state=data.get("state", STATE_STARTING),
             error=data.get("error"),
+            push_error=data.get("push_error"),
             job=data.get("job") or {},
             new_metrics=data.get("new_metrics") or [],
             artifacts=data.get("artifacts") or [],

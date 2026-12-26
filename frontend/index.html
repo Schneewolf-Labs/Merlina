@@ -54,7 +54,11 @@
 <button type="button" class="section-nav-btn" data-section="jobs-section" aria-controls="jobs-section">
         <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M8 14l4-5 4 3 4-6"/></svg>
         <span class="nav-copy"><span class="nav-label">Jobs</span><span class="nav-description">Follow the progress</span></span>
-
+        <span class="nav-status">
+            <span id="jobs-running-chip" class="nav-running-chip" aria-hidden="true" hidden><span class="nav-running-dot"></span><span id="jobs-running-count">0</span></span>
+            <span id="jobs-failed-badge" class="nav-failed-badge" aria-hidden="true" hidden>!</span>
+            <span id="jobs-nav-summary" class="sr-only"></span>
+        </span>
     </button>
 <button type="button" class="section-nav-btn" data-section="inference-section" aria-controls="inference-section">
         <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11a8 8 0 0 1-8 8H5l-4 3V11a10 10 0 0 1 20 0Z"/><path d="M7 10h8M7 14h5"/></svg>

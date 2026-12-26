@@ -616,6 +616,13 @@ class RemoteComputeConfig(BaseModel):
         description="Keep the instance alive after a failure for debugging. "
                     "It keeps billing until YOU terminate it."
     )
+    upload_hold_hours: float = Field(
+        2.0, ge=0, le=48,
+        description="If pushing the trained weights off the instance keeps failing, "
+                    "keep the instance (and keep retrying) for up to this long before "
+                    "giving up. It bills meanwhile, within max_runtime_hours. "
+                    "0 gives up after a few quick retries."
+    )
 
 
 def _clean_hf_namespace(value: Optional[str]) -> Optional[str]:
@@ -2249,6 +2256,7 @@ async def list_jobs():
             "status": job.status,
             "progress": job.progress,
             "name": (job.config or {}).get("output_name") or None,
+            "upload_error": job.upload_error or None,
         }
         for job in jobs_list
     }

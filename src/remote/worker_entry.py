@@ -37,7 +37,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
 from src.job_manager import JobManager
@@ -58,6 +58,14 @@ JOB_ENV_VAR = "MERLINA_REMOTE_JOB_B64"
 TOKEN_ENV_VAR = "MERLINA_WORKER_TOKEN"
 DEFAULT_DB_PATH = "./data/worker_jobs.db"
 
+# Once training is done, this instance holds the only copy of the weights, so
+# a failed push is retried: a few quick attempts for blips, then every
+# HOLD_RETRY_S for up to ``upload_hold_hours`` so an outage or a full quota can
+# be fixed. The control plane still enforces max_runtime_hours throughout.
+QUICK_RETRY_DELAYS_S = (15.0, 60.0, 180.0)
+HOLD_RETRY_S = 300.0
+STOP_CHECK_S = 5.0
+
 
 class WorkerState:
     """Thread-safe worker state shared with the status server."""
@@ -68,6 +76,7 @@ class WorkerState:
         self._lock = threading.Lock()
         self._state = STATE_STARTING
         self._error: Optional[str] = None
+        self._push_error: Optional[str] = None
         self._artifacts: List[str] = []
         self._serve: Dict[str, Any] = {}
         self._serve_probe = None
@@ -80,6 +89,11 @@ class WorkerState:
         with self._lock:
             self._state = STATE_FAILED
             self._error = error
+
+    def set_push_error(self, error: Optional[str]) -> None:
+        """Report that the instance is being held for a failing push."""
+        with self._lock:
+            self._push_error = error
 
     def add_artifact(self, name: str) -> None:
         with self._lock:
@@ -100,6 +114,7 @@ class WorkerState:
             snap = {
                 "state": self._state,
                 "error": self._error,
+                "push_error": self._push_error,
                 "artifacts": list(self._artifacts),
             }
             serve, probe = dict(self._serve), self._serve_probe
@@ -241,6 +256,63 @@ def _resolve_store(payload: Dict[str, Any]):
     return store
 
 
+def _push_with_retry(push: Callable[[], Any], what: str, payload: Dict[str, Any],
+                     job_manager: JobManager, state: WorkerState) -> Any:
+    """Run ``push`` until it succeeds, holding the instance while it fails.
+
+    Raises once the hold window closes, or when the user stops the job during
+    the hold (stopping a failing upload means giving up on it). A stop from
+    before the hold only asked training to end early, so the quick retries
+    still run.
+    """
+    hold_s = float(payload.get("upload_hold_hours") or 0) * 3600
+    hold_until: Optional[float] = None
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            result = push()
+        except Exception as e:
+            error = str(e) or repr(e)
+            if attempt <= len(QUICK_RETRY_DELAYS_S):
+                delay = QUICK_RETRY_DELAYS_S[attempt - 1]
+                logger.warning("Pushing %s failed (attempt %d): %s; retrying in %.0fs",
+                               what, attempt, error, delay)
+                time.sleep(delay)
+                continue
+            now = time.monotonic()
+            if hold_until is None:
+                hold_until = now + hold_s
+            if now >= hold_until:
+                raise RuntimeError(
+                    f"Training finished, but pushing {what} failed {attempt} times: {error}") from e
+            delay = min(HOLD_RETRY_S, hold_until - now)
+            logger.error("Pushing %s failed (attempt %d): %s; holding the instance, retrying in %.0fs",
+                         what, attempt, error, delay)
+            state.set_push_error(
+                f"{error} (attempt {attempt}; still retrying, instance kept for up to "
+                f"{(hold_until - now) / 3600:.1f} more hours)")
+            if _stopped_while_waiting(delay, payload["job_id"], job_manager):
+                raise RuntimeError(
+                    f"Training finished, but the job was stopped while pushing {what} "
+                    f"was failing: {error}") from e
+        else:
+            state.set_push_error(None)
+            return result
+
+
+def _stopped_while_waiting(seconds: float, job_id: str, job_manager: JobManager) -> bool:
+    end = time.monotonic() + seconds
+    while True:
+        job = job_manager.get_job(job_id)
+        if job is not None and job.stop_requested:
+            return True
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(STOP_CHECK_S, remaining))
+
+
 def run_train_stage(payload: Dict[str, Any], job_manager: JobManager,
                     state: WorkerState) -> None:
     # Persist only portable references; worker paths exist for the training
@@ -349,23 +421,30 @@ def _run_train_with_inputs(payload, runtime_config, job_manager, state):
         _cleanup_hf_model_cache_after_full_ft()
 
     state.set_state(STATE_PUSHING)
+
+    def retry(push, what):
+        return _push_with_retry(push, what, payload, job_manager, state)
+
     artifacts_out = payload.get("artifacts_out")
     if artifacts_out is None:
         artifacts_out = ["adapter"]
     if artifacts_out:
         store = _resolve_store(payload)
         for artifact in artifacts_out:
-            store.push_dir(output_dir, artifact)
+            retry(lambda: store.push_dir(output_dir, artifact), f"artifact {artifact!r}")
             state.add_artifact(artifact)
     if payload.get("direct_push_to_hub"):
-        full_repo_id = _push_dir_to_hub(output_dir, payload["config"])
+        full_repo_id = retry(
+            lambda: _push_dir_to_hub(output_dir, payload["config"]), "the model to the Hub")
         state.add_artifact(f"hub:{full_repo_id}")
     if payload.get("publish_store"):
         from src.store_publish import publish_to_store
         config_dict = payload["config"]
         name = config_dict.get("store_model_name") or str(config_dict["output_name"]).rsplit("/", 1)[-1]
-        result = publish_to_store(output_dir, name,
-                                  store=store_from_description(payload["publish_store"]))
+        result = retry(
+            lambda: publish_to_store(output_dir, name,
+                                     store=store_from_description(payload["publish_store"])),
+            "the model to the model store")
         state.add_artifact(result["ref"])
 
 
@@ -393,20 +472,27 @@ def run_merge_stage(payload: Dict[str, Any], job_manager: JobManager,
     )
 
     state.set_state(STATE_PUSHING)
+
+    def retry(push, what):
+        return _push_with_retry(push, what, payload, job_manager, state)
+
     if config_dict.get("push_to_hub"):
         # Publish straight to the user's target repo — re-shipping a merged
         # model through the artifact store would double the upload.
-        full_repo_id = _push_dir_to_hub(merged_dir, config_dict)
+        full_repo_id = retry(
+            lambda: _push_dir_to_hub(merged_dir, config_dict), "the merged model to the Hub")
         state.add_artifact(f"hub:{full_repo_id}")
     else:
         for artifact in payload.get("artifacts_out") or ["merged"]:
-            store.push_dir(merged_dir, artifact)
+            retry(lambda: store.push_dir(merged_dir, artifact), f"artifact {artifact!r}")
             state.add_artifact(artifact)
     if payload.get("publish_store"):
         from src.store_publish import publish_to_store
         name = config_dict.get("store_model_name") or str(config_dict["output_name"]).rsplit("/", 1)[-1]
-        result = publish_to_store(merged_dir, name,
-                                  store=store_from_description(payload["publish_store"]))
+        result = retry(
+            lambda: publish_to_store(merged_dir, name,
+                                     store=store_from_description(payload["publish_store"])),
+            "the merged model to the model store")
         state.add_artifact(result["ref"])
 
     job_manager.update_job(job_id, status="completed", progress=1.0,
