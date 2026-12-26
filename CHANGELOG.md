@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.7] - 2026-12-25
+
+### Fixed
+
+- **FSDP CUDA allocator fragmentation & peak VRAM (`src/training_runner.py`).**
+  Default `PYTORCH_ALLOC_CONF=expandable_segments:True` (and
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`) in distributed training
+  subprocesses so large FSDP all-gather blocks (such as multi-GiB embedding /
+  PLE layers) do not leave tens of GiB reserved-but-unallocated, and switch
+  `fsdp_backward_prefetch` from `BACKWARD_PRE` to `BACKWARD_POST` to avoid
+  overlapping large prefetches with live backward activations.
+
 ## [3.2.6] - 2026-12-25
 
 ### Fixed

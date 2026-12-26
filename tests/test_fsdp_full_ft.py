@@ -270,6 +270,7 @@ class TestConfigAndUtils:
         assert loaded["num_processes"] == 4
         assert loaded["mixed_precision"] == "bf16"
         assert loaded["fsdp_config"]["fsdp_sharding_strategy"] == "FULL_SHARD"
+        assert loaded["fsdp_config"]["fsdp_backward_prefetch"] == "BACKWARD_POST"
         assert loaded["fsdp_config"]["fsdp_state_dict_type"] == "FULL_STATE_DICT"
         assert loaded["fsdp_config"]["fsdp_use_orig_params"] is True
         assert loaded["fsdp_config"]["fsdp_cpu_ram_efficient_loading"] is True

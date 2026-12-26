@@ -1023,7 +1023,7 @@ def _write_fsdp_accelerate_config(
 
     fsdp_cfg: dict[str, Any] = {
         "fsdp_auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
-        "fsdp_backward_prefetch": "BACKWARD_PRE",
+        "fsdp_backward_prefetch": "BACKWARD_POST",
         "fsdp_cpu_ram_efficient_loading": True,
         "fsdp_forward_prefetch": False,
         "fsdp_offload_params": False,
@@ -1174,6 +1174,10 @@ def run_training_distributed(
             env["WANDB_API_KEY"] = config.wandb_key
         if config.gpu_ids is not None:
             env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in config.gpu_ids)
+        # Prevent CUDA caching allocator fragmentation (e.g. multi-GiB FSDP
+        # all-gather blocks sitting reserved-but-unallocated between steps).
+        env.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         if num_gpus > 1:
             # Surface NCCL collective errors instead of hanging silently until
             # the 30-minute default watchdog timeout.
