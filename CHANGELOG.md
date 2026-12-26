@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.4] - 2026-12-25
+
+### Fixed
+
+- **MoE CUDA/ROCm device-strategy compatibility on PyTorch <= 2.8 (`src/utils.py`,
+  `src/train_worker.py`, `src/training_runner.py`).** Guarded
+  `transformers.integrations.moe._cuda_strategy` and `_rocm_strategy` when
+  `torch._C._CudaDeviceProperties` lacks `memory_clock_rate` / `memory_bus_width`
+  (added in PyTorch 2.9), preventing `AttributeError` on the first MoE forward pass
+  in PyTorch 2.8 containers while preserving native `grouped_mm` training dispatch.
+
 ## [3.2.3] - 2026-12-25
 
 ### Fixed

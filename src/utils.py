@@ -542,3 +542,55 @@ def copy_aux_tokenizer_files(model_path: str, output_dir: str) -> None:
             "Preserved auxiliary processor file(s) from %s into %s: %s",
             model_path, output_dir, ", ".join(copied_companion),
         )
+
+
+def patch_transformers_moe_device_strategies() -> bool:
+    """Guard ``transformers.integrations.moe`` CUDA/ROCm strategies on PyTorch <= 2.8.
+
+    ``transformers>=5.27`` reads ``properties.memory_clock_rate`` and
+    ``properties.memory_bus_width`` in ``_cuda_strategy`` / ``_rocm_strategy``
+    to choose between ``batched_mm`` and ``grouped_mm``. Those attributes were
+    added to ``torch._C._CudaDeviceProperties`` in PyTorch 2.9; on PyTorch 2.8
+    they raise ``AttributeError`` on the first MoE forward pass. Falling back
+    to bandwidth ``0`` matches transformers' own ``_xpu_strategy`` behavior and
+    keeps native ``grouped_mm`` active during training.
+    """
+    try:
+        from functools import lru_cache
+        import transformers.integrations.moe as moe
+    except Exception:
+        return False
+
+    strategies = getattr(moe, "_DEVICE_STRATEGIES", None)
+    if not isinstance(strategies, dict):
+        return False
+
+    @lru_cache
+    def _safe_cuda_strategy(device: torch.device) -> tuple[float, bool]:
+        props = torch.cuda.get_device_properties(device)
+        clock = getattr(props, "memory_clock_rate", 0)
+        bus = getattr(props, "memory_bus_width", 0)
+        bandwidth = 2 * clock * 1e3 * bus / 8
+        return bandwidth, torch.cuda.get_device_capability(device)[0] in (9, 10)
+
+    @lru_cache
+    def _safe_rocm_strategy(device: torch.device) -> tuple[float, bool]:
+        props = torch.cuda.get_device_properties(device)
+        capability = torch.cuda.get_device_capability(device)
+        transfers_per_clock = 2
+        if capability >= (10, 0) and not getattr(props, "is_integrated", False):
+            transfers_per_clock = 16
+        elif (9, 4) <= capability < (10, 0):
+            transfers_per_clock = 4
+        clock = getattr(props, "memory_clock_rate", 0)
+        bus = getattr(props, "memory_bus_width", 0)
+        bandwidth = transfers_per_clock * clock * 1e3 * bus / 8
+        return bandwidth, False
+
+    if "cuda" in strategies:
+        moe._cuda_strategy = _safe_cuda_strategy
+        strategies["cuda"] = _safe_cuda_strategy
+    if "rocm" in strategies:
+        moe._rocm_strategy = _safe_rocm_strategy
+        strategies["rocm"] = _safe_rocm_strategy
+    return True

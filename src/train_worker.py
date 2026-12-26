@@ -75,6 +75,7 @@ from src.utils import (
     apply_weight_overlay,
     build_grimoire_config,
     copy_aux_tokenizer_files,
+    patch_transformers_moe_device_strategies,
     fix_vlm_state_dict_on_disk,
 )
 from src.checkpoint_policy import (
@@ -538,6 +539,7 @@ def run_worker(args):
 
     try:
         memory_guard.install()
+        patch_transformers_moe_device_strategies()
 
         # ---- Model loading ----
         if is_main and job_manager:

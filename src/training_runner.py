@@ -89,6 +89,7 @@ from src.utils import (
     build_grimoire_config,
     calculate_effective_batch_size,
     copy_aux_tokenizer_files,
+    patch_transformers_moe_device_strategies,
     fix_vlm_state_dict_on_disk,
     get_num_gpus,
     get_torch_dtype,
@@ -1463,6 +1464,7 @@ def run_training_sync(
             )
 
         # Load model and tokenizer
+        patch_transformers_moe_device_strategies()
         job_manager.update_job(job_id, status="loading_model", progress=0.1)
 
         # Determine if loading from object storage, a local path or HuggingFace.

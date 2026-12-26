@@ -530,3 +530,42 @@ class TestRemoteFullFTAndFSDP:
 
 
 
+
+
+
+def test_patch_transformers_moe_device_strategies_handles_torch28_props(monkeypatch):
+    """MoE CUDA/ROCm strategy must not crash when CudaDeviceProperties lacks memory_clock_rate."""
+    import sys
+    import types
+    import torch
+    from src.utils import patch_transformers_moe_device_strategies
+
+    fake_moe = types.ModuleType("transformers.integrations.moe")
+    fake_moe._cuda_strategy = lambda _dev: (_ for _ in ()).throw(AttributeError("memory_clock_rate"))
+    fake_moe._rocm_strategy = lambda _dev: (_ for _ in ()).throw(AttributeError("memory_clock_rate"))
+    fake_moe._DEVICE_STRATEGIES = {
+        "cuda": fake_moe._cuda_strategy,
+        "rocm": fake_moe._rocm_strategy,
+    }
+    fake_integrations = types.ModuleType("transformers.integrations")
+    fake_integrations.__path__ = []
+    fake_integrations.moe = fake_moe
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.__path__ = []
+    fake_transformers.integrations = fake_integrations
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    monkeypatch.setitem(sys.modules, "transformers.integrations", fake_integrations)
+    monkeypatch.setitem(sys.modules, "transformers.integrations.moe", fake_moe)
+
+    assert patch_transformers_moe_device_strategies() is True
+
+    fake_props = types.SimpleNamespace(name="H200", total_memory=140 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: fake_props)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+    bw, native = fake_moe._DEVICE_STRATEGIES["cuda"](torch.device("cuda:0"))
+    assert bw == 0.0
+    assert native is True
+
+    rbw, rnative = fake_moe._DEVICE_STRATEGIES["rocm"](torch.device("cuda:0"))
+    assert rbw == 0.0
+    assert rnative is False
