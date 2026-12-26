@@ -83,6 +83,96 @@ test.describe('Studio workflow', () => {
         await expect(page.locator('#model-section')).toBeVisible();
     });
 
+    test.describe('sidebar job indicator', () => {
+        const chip = '#jobs-running-chip';
+        const alert = '#jobs-failed-badge';
+        let jobs;
+
+        test.beforeEach(async ({ page }) => {
+            jobs = {};
+            await page.clock.install();
+            await page.route('**/jobs', route => route.fulfill({ json: jobs }));
+        });
+
+        test('counts running jobs and follows changes without a reload', async ({ page }) => {
+            jobs = {
+                a: { status: 'training', progress: 0.4, name: 'one' },
+                b: { status: 'caching_embeddings', progress: 0.1, name: 'two' },
+                c: { status: 'queued', progress: 0, name: 'three' },
+                d: { status: 'completed', progress: 1, name: 'four' },
+            };
+            await page.goto('/');
+            await expect(page.locator(chip)).toHaveText('2');
+            await expect(page.locator(alert)).toBeHidden();
+            await expect(page.getByRole('button', { name: /Jobs.*2 running, 1 queued/ })).toBeVisible();
+
+            for (const id of ['a', 'b', 'c']) jobs[id].status = 'completed';
+            await page.clock.runFor(6000);
+            await expect(page.locator(chip)).toBeHidden();
+        });
+
+        test('a failure stays flagged until Jobs is opened, then stays cleared', async ({ page }) => {
+            jobs = { a: { status: 'training', progress: 0.4, name: 'one' } };
+            await page.goto('/');
+            await expect(page.locator(chip)).toHaveText('1');
+
+            jobs.a.status = 'failed';
+            await page.clock.runFor(6000);
+            await expect(page.locator(alert)).toBeVisible();
+            await expect(page.locator(chip)).toBeHidden();
+            await page.reload();
+            await expect(page.locator(alert)).toBeVisible();
+
+            await page.locator('[data-section="jobs-section"]').click();
+            await expect(page.locator('.job-card .job-status-badge')).toHaveText('failed');
+            await expect(page.locator(alert)).toBeHidden();
+
+            await page.locator('[data-section="model-section"]').click();
+            await page.reload();
+            await expect(page.locator('.job-card')).toHaveCount(1);
+            await expect(page.locator(alert)).toBeHidden();
+
+            jobs = { b: { status: 'failed', progress: 0, name: 'two' }, ...jobs };
+            await page.clock.runFor(6000);
+            await expect(page.locator(alert)).toBeVisible();
+        });
+
+        test('a job modal that was dismissed does not count as seeing the failure', async ({ page }) => {
+            jobs = { a: { status: 'training', progress: 0.4, name: 'one' } };
+            await page.goto('/#jobs-section');
+            await page.locator('.job-card h4').click();
+            await expect(page.locator('#job-modal')).toBeVisible();
+            await page.keyboard.press('Escape');
+            await page.locator('[data-section="model-section"]').click();
+
+            jobs.a.status = 'failed';
+            await page.clock.runFor(6000);
+            await expect(page.locator(alert)).toBeVisible();
+        });
+
+        test('is on screen in the phone nav without scrolling', async ({ page }) => {
+            await page.setViewportSize({ width: 390, height: 844 });
+            jobs = {
+                a: { status: 'training', progress: 0.4, name: 'one' },
+                b: { status: 'failed', progress: 0.2, name: 'two' },
+            };
+            await page.goto('/');
+            await expect(page.locator(chip)).toBeInViewport({ ratio: 1 });
+            await expect(page.locator(alert)).toBeInViewport({ ratio: 1 });
+        });
+
+        test('background refresh updates cards in place', async ({ page }) => {
+            jobs = { a: { status: 'training', progress: 0.4, name: 'one' } };
+            await page.goto('/#jobs-section');
+            const remove = page.locator('.delete-job-btn');
+            await remove.focus();
+            jobs.a.progress = 0.8;
+            await page.clock.runFor(6000);
+            await expect(page.locator('.job-card .progress-text')).toHaveText('80%');
+            await expect(remove).toBeFocused();
+        });
+    });
+
     for (const theme of ['light', 'dark']) {
         test(`all workspaces fit a phone in ${theme} mode`, async ({ page }) => {
             await page.setViewportSize({ width: 390, height: 844 });

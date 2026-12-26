@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Job activity at a glance in the sidebar.** The Jobs nav item shows a chip
+  with the number of running jobs, and a red "!" when a job has failed since
+  you last looked. Opening Jobs (or having that job's modal open) clears it.
+  The job list now refreshes in the background instead of only on page load.
+
 ## [3.2.8] - 2026-12-26
 
 ### Changed
