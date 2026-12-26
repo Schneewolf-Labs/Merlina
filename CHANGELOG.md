@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Job activity at a glance in the sidebar.** The Jobs nav item shows a chip
+  with the number of running jobs, and a red "!" when a job has failed since
+  you last looked, including runs that trained fine but failed their Hub upload
+  (their job card is marked "Upload failed"). Opening Jobs (or having that
+  job's modal open) clears it. The job list now refreshes in the background instead of only on page load.
+- `GET /jobs` includes `upload_error` for each job.
+- **Remote runs no longer lose their weights to one failed push.** The worker
+  retries pushing trained weights off the instance, then keeps the instance and
+  keeps retrying for up to `remote.upload_hold_hours` (default 2, `0` disables)
+  within `max_runtime_hours`. The sidebar "!" lights up while it is still
+  fixable. Needs an updated worker image.
+
+### Fixed
+
+- **Hub upload failures in multi-GPU runs are recorded (`src/train_worker.py`).**
+  The error was only logged, so the job looked like a clean success.
+- Remote jobs no longer report "completed" to live clients while the worker is
+  still pushing artifacts.
+
 ## [3.2.8] - 2026-12-26
 
 ### Changed

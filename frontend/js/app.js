@@ -83,6 +83,7 @@ class MerlinaApp {
 
         // Load existing jobs
         this.jobManager.loadJobs();
+        this.jobManager.startBackgroundRefresh();
 
         // Setup form submission
         this.setupFormSubmission();
@@ -794,6 +795,9 @@ class MerlinaApp {
         if (sectionId === 'storage-section' && this.storageManager) {
             this.storageManager.load();
         }
+
+        // Opening Jobs marks failures as seen and picks up anything new.
+        if (sectionId === 'jobs-section') this.jobManager.onJobsShown();
 
         // Remote GPUs polls its sessions only while it is on screen.
         if (sectionId === 'remote-section') {

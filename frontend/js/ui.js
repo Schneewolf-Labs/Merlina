@@ -1,6 +1,7 @@
 // UI Module - Handles UI updates, notifications, and visual feedback
 
 import { sanitizeHTML } from './validation.js';
+import { uploadFailed } from './job_indicator.js';
 
 /**
  * Toast notification manager
@@ -415,6 +416,7 @@ class JobCardRenderer {
                 <div style="flex: 1; cursor: pointer;" data-action="view-job">
                     <h4>${sanitizeHTML(jobName || jobId)}</h4>
                     <span class="job-status-badge ${statusClass}">${sanitizeHTML(job.status)}</span>
+                    <span class="job-upload-badge status-failed" ${uploadFailed(job) ? '' : 'hidden'}>Upload failed</span>
                 </div>
                 <button class="delete-job-btn" data-action="delete-job" title="Delete job" aria-label="Delete job ${jobId}">
                     🗑️
@@ -444,6 +446,10 @@ class JobCardRenderer {
             statusBadge.className = `job-status-badge status-${job.status}`;
             statusBadge.textContent = sanitizeHTML(job.status);
         }
+
+        // WebSocket updates don't carry upload_error; leave the badge alone then.
+        const uploadBadge = card.querySelector('.job-upload-badge');
+        if (uploadBadge && job.upload_error !== undefined) uploadBadge.hidden = !uploadFailed(job);
 
         if (progressFill && progressText) {
             const progressPercent = Math.round((job.progress || 0) * 100);

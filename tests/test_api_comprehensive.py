@@ -450,6 +450,7 @@ class TestTrainingEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert isinstance(data, dict)
+        assert all("upload_error" in job for job in data.values())
 
 
 # ============================================================================

@@ -33,6 +33,12 @@ small { line-height: 1.65; }
 .nav-description { display: block; font-size: 10px; font-weight: 400; color: var(--text-muted); line-height: 1.5; margin-top: 3px; }
 .nav-step, .section-nav-btn.active .nav-step { width: auto; height: auto; background: none; font-size: 10px; color: var(--text-muted); font-weight: 600; }
 .section-nav-btn.active .nav-step { color: var(--primary-purple); }
+/* Sits on the label's row, out of flow, so the description never wraps. */
+.section-nav-btn { position: relative; }
+.nav-status { position: absolute; top: 9px; right: 12px; display: inline-flex; align-items: center; gap: 5px; }
+.nav-running-chip { display: inline-flex; align-items: center; gap: 5px; height: 18px; padding: 0 7px; border-radius: 9px; background: #75549e; color: #fff; font-size: 10px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
+.nav-running-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: navRunning 1.6s ease-in-out infinite; }
+.nav-failed-badge { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: #c62f4b; color: #fff; font-size: 12px; font-weight: 800; line-height: 1; }
 .sidebar-link { margin-top: auto; padding: 15px 13px 0; border-top: 1px solid var(--border-color); font-size: 11px; color: var(--text-muted); display: flex; justify-content: space-between; }
 .external-icon { width: 15px; height: 15px; }
 .studio-workspace { margin-left: 236px; min-width: 0; }
@@ -157,6 +163,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary-purple
 .job-card:hover { transform: none; border-color: var(--primary-purple); }
 .job-card h4 { color: var(--text-primary); }
 .job-status-badge { font-size: 10px; font-weight: 650; padding: 4px 10px; }
+.job-upload-badge { display: inline-block; margin-left: 6px; border-radius: 12px; font-size: 10px; font-weight: 650; padding: 4px 10px; }
 .status-completed { background: var(--success-light); color: var(--success-dark); }
 .status-failed { background: var(--danger-light); color: var(--danger-dark); }
 .status-training, .status-stopping, .status-saving_stopped { background: var(--warning-light); color: var(--warning-dark); }
@@ -190,6 +197,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary-purple
 .config-toolbar small { color: var(--text-muted) !important; text-align: left !important; }
 .config-toolbar .form-row { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .config-toolbar .action-button { background: var(--bg-secondary) !important; color: var(--text-secondary) !important; padding: 9px 8px; font-size: 11px; }
+@keyframes navRunning { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 @keyframes studioEnter { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 @media (min-width: 1550px) { .welcome-banner { min-height: 258px; } .welcome-art img { width: 153px; height: 170px; } }
 @media (max-width: 1250px) {
@@ -222,6 +230,10 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary-purple
     .section-nav { flex-direction: row; margin: 0; gap: 3px; padding: 0 0 8px; overflow-x: auto; scrollbar-width: none; }
     .section-nav-btn { padding: 9px 11px; gap: 6px; min-height: 38px; border-radius: 8px; }
     .nav-label { display: inline; white-space: nowrap; font-size: 11px; }
+    .nav-status { position: relative; top: auto; right: auto; }
+    /* Jobs starts off-screen in the scrolling nav; pin it while it has news. */
+    .section-nav-btn:has(.nav-status > [aria-hidden]:not([hidden])) { position: sticky; right: 0; z-index: 1; border-color: var(--border-color); }
+    .section-nav-btn:not(.active):has(.nav-status > [aria-hidden]:not([hidden])) { background: var(--sidebar-bg); }
     .nav-icon { width: 15px; height: 15px; }
     .studio-workspace { margin: 0; }
     .studio-topbar { height: 52px; padding: 0 20px; }
