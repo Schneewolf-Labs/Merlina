@@ -1023,9 +1023,9 @@ def _write_fsdp_accelerate_config(
 
     fsdp_cfg: dict[str, Any] = {
         "fsdp_auto_wrap_policy": "TRANSFORMER_BASED_WRAP",
-        "fsdp_backward_prefetch": "BACKWARD_POST",
+        "fsdp_backward_prefetch": "BACKWARD_PRE",
         "fsdp_cpu_ram_efficient_loading": True,
-        "fsdp_forward_prefetch": False,
+        "fsdp_forward_prefetch": True,
         "fsdp_offload_params": False,
         "fsdp_sharding_strategy": "FULL_SHARD",
         "fsdp_state_dict_type": "FULL_STATE_DICT",

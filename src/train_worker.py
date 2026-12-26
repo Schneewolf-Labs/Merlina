@@ -169,6 +169,258 @@ def _get_auto_model_class(model_name: str, model_type: str = "auto"):
         return AutoModelForCausalLM, False
 
 
+def _matches_freeze_patterns(name: str, patterns) -> bool:
+    """Return True if parameter ``name`` matches any freeze pattern.
+
+    Uses the same semantics as ``GrimoireTrainer._apply_freeze_modules``:
+    glob patterns (``*``, ``?``, ``[``) use ``fnmatchcase``, plain strings use
+    substring matching.
+    """
+    if not patterns:
+        return False
+    import fnmatch
+
+    return any(
+        fnmatch.fnmatchcase(name, pat)
+        if any(ch in pat for ch in "*?[")
+        else (pat in name)
+        for pat in patterns
+    )
+
+
+def _pick_cpu_offload_dir(required_bytes: int) -> str | None:
+    """Choose a writable local directory with enough free space for an offload file."""
+    import shutil
+    import tempfile
+
+    margin = 2 * 1024**3 if required_bytes >= 1024**3 else 64 * 1024**2
+    candidates = [
+        os.environ.get("TMPDIR"),
+        tempfile.gettempdir(),
+        "/tmp",
+        "/workspace",
+        os.getcwd(),
+    ]
+    seen = set()
+    best_dir = None
+    best_free = -1
+    for cand in candidates:
+        if not cand:
+            continue
+        norm = os.path.realpath(cand)
+        if norm in seen or not os.path.isdir(norm) or not os.access(norm, os.W_OK):
+            continue
+        seen.add(norm)
+        try:
+            free = shutil.disk_usage(norm).free
+        except OSError:
+            continue
+        if free >= required_bytes + margin and free > best_free:
+            best_dir = norm
+            best_free = free
+    return best_dir
+
+
+def _offload_frozen_cpu_embeddings_for_fsdp(
+    model,
+    *,
+    job_id: str,
+    global_rank: int,
+    freeze_modules=None,
+    use_lora: bool = False,
+    modules_to_save=None,
+):
+    """Keep frozen oversized CPU-capable embeddings (e.g. Qwen4 PLE n-gram tables)
+    resident in shared CPU memory instead of sharding/all-gathering them on GPU.
+
+    ``Qwen4MoeTextNGramEmbedding.forward()`` explicitly runs ``self.ngram_embedding``
+    on ``self.ngram_embedding.weight.device`` and transfers only the small looked-up
+    activations back to GPU. Keeping a frozen 38 GiB n-gram table out of FSDP saves
+    ~48 GiB/GPU of sharded + all-gather VRAM and avoids CUDA allocator thrashing.
+
+    To avoid multiplying host RAM by ``world_size``, rank 0 writes the tensor once to
+    a local file, drops its private copy, and every rank maps the same shared
+    page-cache backing via ``torch.UntypedStorage.from_file(..., shared=True)``.
+
+    Returns ``(offloaded_modules, temp_files)``.
+    """
+    import torch.distributed as dist
+
+    targets = []
+    save_mods = set(modules_to_save or [])
+    for mod_name, mod in model.named_modules():
+        if type(mod).__name__ != "Qwen4MoeTextNGramEmbedding":
+            continue
+        emb = getattr(mod, "ngram_embedding", None)
+        if not isinstance(emb, torch.nn.Embedding):
+            continue
+        param_name = f"{mod_name}.ngram_embedding.weight"
+        lora_frozen = use_lora and not any(
+            s in param_name for s in save_mods
+        )
+        is_frozen = (
+            not emb.weight.requires_grad
+            or _matches_freeze_patterns(param_name, freeze_modules)
+            or lora_frozen
+        )
+        if is_frozen:
+            targets.append((param_name, emb))
+
+    if not targets:
+        return [], []
+
+    targets.sort(key=lambda item: item[0])
+
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", world_size))
+    if world_size > 1 and local_world_size != world_size:
+        logger.warning(
+            "Skipping shared-file CPU embedding offload on multi-node FSDP "
+            "(WORLD_SIZE=%d != LOCAL_WORLD_SIZE=%d)",
+            world_size,
+            local_world_size,
+        )
+        return [], []
+
+    is_dist = dist.is_available() and dist.is_initialized()
+    offloaded_modules = []
+    temp_files = []
+
+    for idx, (param_name, emb) in enumerate(targets):
+        shape = tuple(emb.weight.shape)
+        dtype = emb.weight.dtype
+        nbytes = emb.weight.numel() * emb.weight.element_size()
+
+        path = None
+        if global_rank == 0:
+            if emb.weight.device.type == "meta":
+                logger.warning(
+                    "Cannot CPU-offload %s: weight is on meta device on rank 0",
+                    param_name,
+                )
+            else:
+                out_dir = _pick_cpu_offload_dir(nbytes)
+                if out_dir is None:
+                    logger.warning(
+                        "Skipping CPU offload for %s (%.2f GiB): insufficient free disk space",
+                        param_name,
+                        nbytes / (1024**3),
+                    )
+                else:
+                    safe_job = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(job_id))
+                    path = os.path.join(out_dir, f"merlina_fsdp_cpu_offload_{safe_job}_{idx}.bin")
+                    t0 = time.monotonic()
+                    w_bytes = emb.weight.detach().contiguous().cpu().view(torch.uint8).reshape(-1)
+                    chunk = 64 * 1024 * 1024
+                    with open(path, "wb") as f:
+                        for off in range(0, w_bytes.numel(), chunk):
+                            f.write(memoryview(w_bytes[off : off + chunk].numpy()))
+                    del w_bytes
+                    # Release rank 0's private copy before mapping the shared backing
+                    emb.weight = torch.nn.Parameter(
+                        torch.empty(0, dtype=dtype), requires_grad=False
+                    )
+                    gc.collect()
+                    logger.info(
+                        "Wrote frozen CPU-offloaded embedding %s (%.2f GiB) to %s in %.1fs",
+                        param_name,
+                        nbytes / (1024**3),
+                        path,
+                        time.monotonic() - t0,
+                    )
+
+        if is_dist:
+            path_box = [path]
+            dist.broadcast_object_list(path_box, src=0)
+            path = path_box[0]
+
+        if path is None:
+            continue
+
+        storage = torch.UntypedStorage.from_file(path, shared=True, nbytes=nbytes)
+        shared_tensor = torch.empty(0, dtype=dtype).set_(storage, 0, shape)
+        emb.weight = torch.nn.Parameter(shared_tensor, requires_grad=False)
+        offloaded_modules.append(emb)
+        temp_files.append(path)
+
+    if is_dist and offloaded_modules:
+        dist.barrier()
+
+    if global_rank == 0 and offloaded_modules:
+        total_gib = sum(
+            m.weight.numel() * m.weight.element_size() for m in offloaded_modules
+        ) / (1024**3)
+        logger.info(
+            "FSDP CPU embedding offload active for %d module(s) (%.2f GiB kept in shared CPU RAM)",
+            len(offloaded_modules),
+            total_gib,
+        )
+
+    return offloaded_modules, temp_files
+
+
+def _configure_fsdp_cpu_offload_plugin(
+    offloaded_modules,
+    *,
+    mixed_precision: str,
+    gradient_accumulation_steps: int,
+):
+    """Attach CPU-offloaded modules to Accelerate's singleton FSDP plugin.
+
+    Sets ``fsdp_plugin.ignored_modules`` so FSDP excludes the offloaded
+    embeddings from sharding/all-gather/device placement, and wraps
+    ``fsdp_plugin.param_init_fn`` so child FSDP wrappers (which receive
+    ``ignored_states=ignored_params`` rather than ``ignored_modules`` in
+    PyTorch FSDP) do not call ``to_empty(device=cuda)`` on them on non-zero
+    ranks when ``cpu_ram_efficient_loading=True``.
+    """
+    if not offloaded_modules:
+        return None
+    from accelerate import Accelerator
+
+    accel = Accelerator(
+        mixed_precision=mixed_precision,
+        gradient_accumulation_steps=gradient_accumulation_steps,
+    )
+    fsdp_plugin = getattr(accel.state, "fsdp_plugin", None)
+    if fsdp_plugin is None:
+        return None
+
+    existing = list(fsdp_plugin.ignored_modules or []) if not isinstance(fsdp_plugin.ignored_modules, str) else []
+    fsdp_plugin.ignored_modules = existing + list(offloaded_modules)
+
+    orig_param_init_fn = getattr(fsdp_plugin, "param_init_fn", None)
+    if orig_param_init_fn is not None:
+        protected = {sub for mod in offloaded_modules for sub in mod.modules()}
+
+        def _preserve_cpu_offload_param_init(
+            module,
+            _orig=orig_param_init_fn,
+            _protected=protected,
+        ):
+            if module in _protected:
+                return module
+            return _orig(module)
+
+        fsdp_plugin.param_init_fn = _preserve_cpu_offload_param_init
+
+    return fsdp_plugin
+
+
+def _cleanup_offload_files(temp_files, *, is_main: bool) -> None:
+    """Remove temporary shared-mmap offload files on rank 0 (best-effort)."""
+    if not is_main or not temp_files:
+        return
+    for path in list(temp_files):
+        try:
+            if path and os.path.exists(path):
+                os.unlink(path)
+                logger.info("Removed temporary FSDP CPU offload file: %s", path)
+        except OSError as exc:
+            logger.warning("Could not remove temporary offload file %s: %s", path, exc)
+    temp_files.clear()
+
+
 def _cleanup_training_resources(model, trainer):
     """Clean up training resources to free GPU memory."""
     try:
@@ -551,6 +803,7 @@ def run_worker(args):
 
     model = None
     trainer = None
+    offload_temp_files = []
 
     # Unified-memory protection (DGX Spark / Grace-Blackwell): cap the CUDA
     # allocator and watch free system RAM so a spike fails this rank's job
@@ -679,6 +932,17 @@ def run_worker(args):
 
         if getattr(config, "weight_overlay", None):
             apply_weight_overlay(model, config.weight_overlay)
+
+        fsdp_offloaded_modules = []
+        if is_fsdp and bnb_config is None:
+            fsdp_offloaded_modules, offload_temp_files = _offload_frozen_cpu_embeddings_for_fsdp(
+                model,
+                job_id=args.job_id,
+                global_rank=global_rank,
+                freeze_modules=getattr(config, "freeze_modules", None),
+                use_lora=config.use_lora,
+                modules_to_save=getattr(config, "modules_to_save", None),
+            )
 
         # LoRA setup
         peft_config = None
@@ -995,6 +1259,13 @@ def run_worker(args):
         if memory_guard.active:
             callbacks.append(EvalMemoryTeardownCallback())
 
+        if fsdp_offloaded_modules:
+            _configure_fsdp_cpu_offload_plugin(
+                fsdp_offloaded_modules,
+                mixed_precision=mixed_precision,
+                gradient_accumulation_steps=config.gradient_accumulation_steps,
+            )
+
         trainer = GrimoireTrainer(
             model=model,
             tokenizer=tokenizer,
@@ -1044,6 +1315,24 @@ def run_worker(args):
         # rank 0 writes the checkpoint to disk.
         trainer.save_model(final_output_dir)
 
+        final_step = trainer.global_step
+        final_max_steps = trainer.max_steps
+
+        # Release model/trainer references on ALL ranks so any shared CPU-offload
+        # mmap backing file can be unlinked before Hub upload starts.
+        memory_guard.set_trainer(None)  # drop the guard's reference so del works
+        del trainer, model
+        trainer = None
+        model = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if offload_temp_files:
+            import torch.distributed as dist
+            if dist.is_available() and dist.is_initialized():
+                dist.barrier()
+            _cleanup_offload_files(offload_temp_files, is_main=is_main)
+
         if is_main:
             copy_aux_tokenizer_files(model_path, final_output_dir)
             if is_store_ref(config.base_model):
@@ -1051,17 +1340,6 @@ def run_worker(args):
             if run_provenance is not None:
                 from src.provenance import write_provenance
                 write_provenance(final_output_dir, run_provenance)
-
-            final_step = trainer.global_step
-            final_max_steps = trainer.max_steps
-
-            # Cleanup before potential upload
-            memory_guard.set_trainer(None)  # drop the guard's reference so del works
-            del trainer, model
-            trainer = None
-            model = None
-            gc.collect()
-            torch.cuda.empty_cache()
 
             # Write completion to progress file. Best-effort: the model is
             # already saved, so a missing/unwritable progress file (e.g. the
@@ -1159,6 +1437,7 @@ def run_worker(args):
         except Exception:
             logger.exception("Memory guard shutdown failed")
         _cleanup_training_resources(model, trainer)
+        _cleanup_offload_files(offload_temp_files, is_main=is_main)
 
 
 def main():

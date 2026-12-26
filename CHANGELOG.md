@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.8] - 2026-12-26
+
+### Changed
+
+- **FSDP shared-CPU offload for frozen PLE n-gram embeddings (`src/train_worker.py`,
+  `src/training_runner.py`).** Keep frozen `Qwen4MoeTextNGramEmbedding.ngram_embedding`
+  tables resident in shared file-backed CPU memory (`torch.UntypedStorage.from_file(..., shared=True)`)
+  and exclude them from FSDP sharding/all-gather via `fsdp_plugin.ignored_modules` plus a
+  guarded `param_init_fn` so non-zero ranks under `cpu_ram_efficient_loading` keep the
+  shared CPU weight intact. Eliminates tens of GiB/GPU of peak FSDP VRAM pressure and CUDA
+  allocator thrashing while preserving bit-exact `FULL_STATE_DICT` checkpoint saves. With
+  oversized frozen tables off GPU, restores `fsdp_backward_prefetch=BACKWARD_PRE` and
+  enables `fsdp_forward_prefetch=True` to overlap collectives with compute.
+
 ## [3.2.7] - 2026-12-25
 
 ### Fixed

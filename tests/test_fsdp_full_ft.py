@@ -270,7 +270,8 @@ class TestConfigAndUtils:
         assert loaded["num_processes"] == 4
         assert loaded["mixed_precision"] == "bf16"
         assert loaded["fsdp_config"]["fsdp_sharding_strategy"] == "FULL_SHARD"
-        assert loaded["fsdp_config"]["fsdp_backward_prefetch"] == "BACKWARD_POST"
+        assert loaded["fsdp_config"]["fsdp_backward_prefetch"] == "BACKWARD_PRE"
+        assert loaded["fsdp_config"]["fsdp_forward_prefetch"] is True
         assert loaded["fsdp_config"]["fsdp_state_dict_type"] == "FULL_STATE_DICT"
         assert loaded["fsdp_config"]["fsdp_use_orig_params"] is True
         assert loaded["fsdp_config"]["fsdp_cpu_ram_efficient_loading"] is True
@@ -466,6 +467,67 @@ class TestRemoteFullFTAndFSDP:
             weight_overlay=str(good),
         )
         assert check_remote_compatible(cfg_good) == []
+
+    def test_fsdp_cpu_offload_helpers(self, tmp_path):
+        import types
+        from src.train_worker import (
+            _cleanup_offload_files,
+            _configure_fsdp_cpu_offload_plugin,
+            _matches_freeze_patterns,
+        )
+
+        # Freeze pattern matching (substring + glob)
+        assert _matches_freeze_patterns(
+            "model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+            ["ple_embedding", "lm_head"],
+        )
+        assert _matches_freeze_patterns(
+            "model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+            ["*ngram_embedding*"],
+        )
+        assert not _matches_freeze_patterns(
+            "model.layers.1.mlp.gate.weight",
+            ["ple_embedding", "lm_head"],
+        )
+
+        # Plugin configuration preserves ignored_modules and guards param_init_fn
+        protected_mod = MagicMock()
+        protected_mod.modules.return_value = [protected_mod]
+        other_mod = MagicMock()
+        called_with = []
+
+        plugin = MagicMock()
+        plugin.ignored_modules = []
+        plugin.param_init_fn = lambda m: (called_with.append(m) or m)
+
+        fake_accel = MagicMock()
+        fake_accel.state.fsdp_plugin = plugin
+        fake_accel_mod = types.ModuleType("accelerate")
+        fake_accel_mod.Accelerator = MagicMock(return_value=fake_accel)
+
+        with patch.dict(sys.modules, {"accelerate": fake_accel_mod}):
+            ret = _configure_fsdp_cpu_offload_plugin(
+                [protected_mod],
+                mixed_precision="bf16",
+                gradient_accumulation_steps=1,
+            )
+
+        assert ret is plugin
+        assert protected_mod in plugin.ignored_modules
+        assert plugin.param_init_fn(protected_mod) is protected_mod
+        assert called_with == []
+        assert plugin.param_init_fn(other_mod) is other_mod
+        assert called_with == [other_mod]
+
+        # Cleanup removes offload files only on rank 0
+        f1 = tmp_path / "offload_0.bin"
+        f1.write_bytes(b"1234")
+        files = [str(f1)]
+        _cleanup_offload_files(files, is_main=False)
+        assert f1.exists()
+        _cleanup_offload_files(files, is_main=True)
+        assert not f1.exists()
+        assert files == []
 
     def test_build_fsdp_meta_skeleton_keeps_params_on_meta_and_ties_weights(self):
         from contextlib import contextmanager
