@@ -2,6 +2,7 @@
 
 import json
 import sys
+import types
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -599,7 +600,6 @@ class TestRemoteFullFTAndFSDP:
 def test_patch_transformers_moe_device_strategies_handles_torch28_props(monkeypatch):
     """MoE CUDA/ROCm strategy must not crash when CudaDeviceProperties lacks memory_clock_rate."""
     import sys
-    import types
     import torch
     from src.utils import patch_transformers_moe_device_strategies
 
@@ -662,31 +662,42 @@ def test_configure_cuda_sdpa_backends_disables_cudnn_on_sm90_and_sm100(monkeypat
 
     calls = []
     monkeypatch.delenv("MERLINA_ENABLE_CUDNN_SDP", raising=False)
-    monkeypatch.setattr(utils_mod.torch.cuda, "is_available", lambda: True, raising=False)
-    monkeypatch.setattr(utils_mod.torch.backends.cuda, "enable_cudnn_sdp", lambda flag: calls.append(flag), raising=False)
-    monkeypatch.setattr(utils_mod.torch.backends.cudnn, "version", lambda: 91900, raising=False)
+    # Swap in a whole fake torch: patching attributes on the suite-wide MagicMock
+    # torch isn't undone cleanly on Python < 3.13 and breaks later tests.
+    capability = [None]
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            is_available=lambda: True,
+            get_device_capability=lambda: capability[0],
+        ),
+        backends=types.SimpleNamespace(
+            cuda=types.SimpleNamespace(enable_cudnn_sdp=calls.append),
+            cudnn=types.SimpleNamespace(version=lambda: 91900),
+        ),
+    )
+    monkeypatch.setattr(utils_mod, "torch", fake_torch)
 
     # Hopper SM90 -> disabled
-    monkeypatch.setattr(utils_mod.torch.cuda, "get_device_capability", lambda: (9, 0), raising=False)
+    capability[0] = (9, 0)
     assert utils_mod.configure_cuda_sdpa_backends() is True
     assert calls == [False]
 
     # Blackwell SM100 -> disabled
     calls.clear()
-    monkeypatch.setattr(utils_mod.torch.cuda, "get_device_capability", lambda: (10, 0), raising=False)
+    capability[0] = (10, 0)
     assert utils_mod.configure_cuda_sdpa_backends() is True
     assert calls == [False]
 
     # Ampere SM86 -> untouched
     calls.clear()
-    monkeypatch.setattr(utils_mod.torch.cuda, "get_device_capability", lambda: (8, 6), raising=False)
+    capability[0] = (8, 6)
     assert utils_mod.configure_cuda_sdpa_backends() is False
     assert calls == []
 
     # Explicit opt-in override -> untouched
     calls.clear()
     monkeypatch.setenv("MERLINA_ENABLE_CUDNN_SDP", "1")
-    monkeypatch.setattr(utils_mod.torch.cuda, "get_device_capability", lambda: (9, 0), raising=False)
+    capability[0] = (9, 0)
     assert utils_mod.configure_cuda_sdpa_backends() is False
     assert calls == []
 
