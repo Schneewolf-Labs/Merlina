@@ -163,6 +163,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary-purple
 .job-card:hover { transform: none; border-color: var(--primary-purple); }
 .job-card h4 { color: var(--text-primary); }
 .job-status-badge { font-size: 10px; font-weight: 650; padding: 4px 10px; }
+.job-upload-badge { display: inline-block; margin-left: 6px; border-radius: 12px; font-size: 10px; font-weight: 650; padding: 4px 10px; }
 .status-completed { background: var(--success-light); color: var(--success-dark); }
 .status-failed { background: var(--danger-light); color: var(--danger-dark); }
 .status-training, .status-stopping, .status-saving_stopped { background: var(--warning-light); color: var(--warning-dark); }

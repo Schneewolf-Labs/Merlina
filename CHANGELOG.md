@@ -11,8 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Job activity at a glance in the sidebar.** The Jobs nav item shows a chip
   with the number of running jobs, and a red "!" when a job has failed since
-  you last looked. Opening Jobs (or having that job's modal open) clears it.
+  you last looked, including runs that trained fine but failed their Hub upload
+  (their job card is marked "Upload failed"). Opening Jobs (or having that job's modal open) clears it.
   The job list now refreshes in the background instead of only on page load.
+- `GET /jobs` includes `upload_error` for each job.
+
+### Fixed
+
+- **Hub upload failures in multi-GPU runs are recorded (`src/train_worker.py`).**
+  The error was only logged, so the job looked like a clean success.
 
 ## [3.2.8] - 2026-12-26
 

@@ -6,6 +6,11 @@ const SEEN_KEY = 'merlina_seen_failures';
 // (caching_embeddings, provisioning, ...) show up without a change here.
 const NOT_RUNNING = new Set(['queued', 'completed', 'failed', 'stopped', 'cancelled']);
 
+const isRunning = status => !NOT_RUNNING.has(status);
+
+/** A run that trained fine but never reached the Hub is still `completed`. */
+const uploadFailed = job => Boolean(job.upload_error) && !isRunning(job.status);
+
 /**
  * Tracks job statuses and mirrors them into the sidebar.
  *
@@ -15,34 +20,40 @@ const NOT_RUNNING = new Set(['queued', 'completed', 'failed', 'stopped', 'cancel
 class JobIndicator {
     constructor(isViewing) {
         this.isViewing = isViewing;
-        this.statuses = new Map();
+        this.jobs = new Map();
         this.seen = [];
     }
 
     /** Replace every known status with a /jobs response. */
     setJobs(jobs) {
-        this.statuses = new Map(Object.entries(jobs).map(([id, job]) => [id, job.status]));
+        this.jobs = new Map(Object.entries(jobs));
         this.render();
     }
 
-    /** Update one job, e.g. from a WebSocket message. */
-    setStatus(jobId, status) {
+    /** Update one job from a status message, which may lack `upload_error`. */
+    updateJob(jobId, { status, upload_error }) {
         if (!jobId || !status) return;
-        this.statuses.set(jobId, status);
+        const known = this.jobs.get(jobId);
+        this.jobs.set(jobId, {
+            status,
+            upload_error: upload_error === undefined ? known?.upload_error : upload_error,
+        });
         this.render();
     }
 
     summarize() {
-        const entries = [...this.statuses];
-        const failed = entries.filter(([, status]) => status === 'failed').map(([id]) => id);
+        const jobs = [...this.jobs.values()];
+        const failed = [...this.jobs]
+            .filter(([, job]) => job.status === 'failed' || uploadFailed(job))
+            .map(([id]) => id);
         const previouslySeen = this._loadSeen();
         // Keeping only jobs that are still failed bounds the list, and lets a
         // job that recovers and then fails again raise the mark again.
         const seen = failed.filter(id => previouslySeen.includes(id) || this.isViewing(id));
         this._saveSeen(seen, previouslySeen);
         return {
-            running: entries.filter(([, status]) => !NOT_RUNNING.has(status)).length,
-            queued: entries.filter(([, status]) => status === 'queued').length,
+            running: jobs.filter(job => isRunning(job.status)).length,
+            queued: jobs.filter(job => job.status === 'queued').length,
             unseenFailures: failed.length - seen.length,
         };
     }
@@ -88,4 +99,4 @@ class JobIndicator {
     }
 }
 
-export { JobIndicator };
+export { JobIndicator, uploadFailed };

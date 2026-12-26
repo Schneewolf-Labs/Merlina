@@ -452,7 +452,7 @@ class JobManager {
      * Update job UI elements
      */
     updateJobUI(status) {
-        this.indicator.setStatus(status.job_id || this.currentJobId, status.status);
+        this.indicator.updateJob(status.job_id || this.currentJobId, status);
 
         // Update progress bar
         const progressPercent = Math.round((status.progress || 0) * 100);

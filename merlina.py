@@ -2249,6 +2249,7 @@ async def list_jobs():
             "status": job.status,
             "progress": job.progress,
             "name": (job.config or {}).get("output_name") or None,
+            "upload_error": job.upload_error or None,
         }
         for job in jobs_list
     }

@@ -137,6 +137,30 @@ test.describe('Studio workflow', () => {
             await expect(page.locator(alert)).toBeVisible();
         });
 
+        test('a failed Hub upload is flagged even though the run completed', async ({ page }) => {
+            jobs = { a: { status: 'uploading', progress: 0.95, name: 'one', upload_error: null } };
+            await page.goto('/');
+            await expect(page.locator(chip)).toHaveText('1');
+
+            jobs.a = { ...jobs.a, status: 'completed', progress: 1, upload_error: '403 Forbidden' };
+            await page.clock.runFor(6000);
+            await expect(page.locator(alert)).toBeVisible();
+
+            await page.locator('[data-section="jobs-section"]').click();
+            await expect(page.locator('.job-upload-badge')).toBeVisible();
+            await expect(page.locator(alert)).toBeHidden();
+
+            // Retrying clears the error; a second failure is news again.
+            await page.locator('[data-section="model-section"]').click();
+            jobs.a = { ...jobs.a, status: 'uploading', upload_error: null };
+            await page.clock.runFor(6000);
+            await expect(page.locator(chip)).toHaveText('1');
+            await expect(page.locator('.job-upload-badge')).toHaveAttribute('hidden', '');
+            jobs.a = { ...jobs.a, status: 'completed', upload_error: '403 Forbidden' };
+            await page.clock.runFor(6000);
+            await expect(page.locator(alert)).toBeVisible();
+        });
+
         test('a job modal that was dismissed does not count as seeing the failure', async ({ page }) => {
             jobs = { a: { status: 'training', progress: 0.4, name: 'one' } };
             await page.goto('/#jobs-section');

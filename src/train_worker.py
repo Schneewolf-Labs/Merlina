@@ -1367,7 +1367,15 @@ def run_worker(args):
                     logger.error(f"Upload failed: {upload_err}", exc_info=True)
                     logger.info(f"Model saved locally at: {final_output_dir}")
                     if job_manager:
-                        job_manager.update_job(args.job_id, status="completed", progress=1.0, output_dir=final_output_dir)
+                        # Training succeeded, so the job is completed; the upload
+                        # error is stored separately so the UI can flag it.
+                        job_manager.update_job(
+                            args.job_id,
+                            status="completed",
+                            progress=1.0,
+                            output_dir=final_output_dir,
+                            upload_error=str(upload_err) or repr(upload_err),
+                        )
             else:
                 if job_manager:
                     final_status = "stopped" if was_stopped else "completed"
