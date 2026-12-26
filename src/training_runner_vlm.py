@@ -46,12 +46,13 @@ from artemis_vlm import (
 from src.training_runner import (
     WebSocketCallback,
     EvalMemoryTeardownCallback,
+    NonFiniteLossGuardCallback,
     send_websocket_update,
     _cleanup_training_resources,
 )
 from src.job_manager import JobManager
 from src.websocket_manager import websocket_manager
-from src.utils import build_grimoire_config, get_num_gpus
+from src.utils import build_grimoire_config, configure_cuda_sdpa_backends, get_num_gpus
 from src.model_card import generate_wandb_run_name
 from grimoire import TrainingConfig
 from src.checkpoint_policy import (
@@ -365,6 +366,7 @@ def run_vlm_training_sync(
     try:
         job_manager.update_job(job_id, status="initializing", progress=0.0)
         memory_guard.install()
+        configure_cuda_sdpa_backends()
         send_websocket_update(
             websocket_manager.send_status_update(
                 job_id=job_id, status="initializing", progress=0.0,
@@ -504,7 +506,7 @@ def run_vlm_training_sync(
         )
 
         # ---- Trainer ----
-        callbacks = [WebSocketCallback(job_id, job_manager, event_loop)]
+        callbacks = [WebSocketCallback(job_id, job_manager, event_loop), NonFiniteLossGuardCallback()]
         if memory_guard.active:
             callbacks.append(EvalMemoryTeardownCallback())
 

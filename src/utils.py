@@ -594,3 +594,46 @@ def patch_transformers_moe_device_strategies() -> bool:
         moe._rocm_strategy = _safe_rocm_strategy
         strategies["rocm"] = _safe_rocm_strategy
     return True
+
+
+def configure_cuda_sdpa_backends() -> bool:
+    """Disable cuDNN SDPA on Hopper/Blackwell GPUs to avoid backward NaN bugs.
+
+    PyTorch >= 2.11 prefers the cuDNN SDPA backend by default on SM90+ GPUs
+    (H100/H200/B200/B300), and enables ``head_dim <= 256`` in cuDNN >= 9.10.
+    Upstream cuDNN SDPA backward has confirmed silent NaN regressions in
+    ``grad_q`` when an explicit ``attn_mask`` is passed:
+
+    - ``pytorch/pytorch#196678`` / ``#199731`` (cuDNN <= 9.25 on Hopper SM90):
+      ``seq_len % 128 == 64`` with low-LSE / fully-masked query rows overflows
+      ``exp(0 - lse)`` on the padded half of the last 128-wide key tile.
+    - ``pytorch/pytorch#200406`` (cuDNN <= 9.26 on Blackwell SM100/SM103):
+      ``head_dim == 256`` with a boolean ``attn_mask`` returns NaN ``grad_q``.
+
+    Disabling ``cudnn_sdp`` keeps FlashAttention and Memory-Efficient (CUTLASS)
+    SDPA active at full Tensor Core speed without altering attention masks.
+    Set ``MERLINA_ENABLE_CUDNN_SDP=1`` to opt back into cuDNN SDPA.
+    """
+    if os.environ.get("MERLINA_ENABLE_CUDNN_SDP", "").lower() in ("1", "true", "yes"):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    enable_fn = getattr(torch.backends.cuda, "enable_cudnn_sdp", None)
+    if enable_fn is None:
+        return False
+    try:
+        major, minor = torch.cuda.get_device_capability()
+    except Exception:
+        return False
+    if major < 9:
+        return False
+    enable_fn(False)
+    cudnn_ver = torch.backends.cudnn.version() if hasattr(torch.backends, "cudnn") else None
+    logger.info(
+        "Disabled cuDNN SDPA backend on SM%d%d (cuDNN %s) to avoid backward NaN "
+        "regressions with explicit attn_mask (pytorch#196678, pytorch#200406); "
+        "Flash/Efficient SDPA remains active. Set MERLINA_ENABLE_CUDNN_SDP=1 to override.",
+        major, minor, cudnn_ver,
+    )
+    return True
+

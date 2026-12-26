@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.9] - 2026-12-26
+
+### Fixed
+
+- **Hopper/Blackwell cuDNN SDPA backward NaN guard (`src/utils.py`,
+  `src/train_worker.py`, `src/training_runner.py`, `src/training_runner_vlm.py`).** Disable
+  `torch.backends.cuda.enable_cudnn_sdp(False)` on SM90+ GPUs by default so
+  masked/sparse SDPA attention uses FlashAttention or Memory-Efficient (CUTLASS)
+  SDPA instead of the cuDNN SDPA backward kernels affected by `pytorch#196678`
+  (`seq_len % 128 == 64` with explicit `attn_mask` and low-LSE / fully-masked
+  rows on Hopper) and `pytorch#200406` (`head_dim == 256` with boolean masks on
+  Blackwell). Set `MERLINA_ENABLE_CUDNN_SDP=1` to opt back in.
+
+### Added
+
+- **Non-finite loss early-abort guard (`src/trainer_metrics.py`,
+  `src/train_worker.py`, `src/training_runner.py`, `src/training_runner_vlm.py`).** Track consecutive
+  non-finite (`NaN`/`Inf`) training loss steps (synchronized across ranks via
+  `all_reduce(MAX)` under DDP/FSDP) and abort training as `failed` after 2
+  consecutive non-finite steps by default (`MERLINA_MAX_NONFINITE_STEPS=0` to
+  disable), preventing runaway GPU burn and corrupted uploads.
+
 ## [3.2.8] - 2026-12-26
 
 ### Changed

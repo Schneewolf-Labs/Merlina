@@ -655,3 +655,66 @@ def test_worker_monitor_includes_worker_log_tail_on_unexpected_exit(tmp_path):
     assert "NCCL WARN timeout" in err
     assert "RuntimeError: boom" in err
 
+
+def test_configure_cuda_sdpa_backends_disables_cudnn_on_sm90_and_sm100(monkeypatch):
+    """cuDNN SDPA should be disabled on SM90+/Hopper/Blackwell unless opted back in."""
+    import src.utils as utils_mod
+
+    calls = []
+    monkeypatch.delenv("MERLINA_ENABLE_CUDNN_SDP", raising=False)
+    monkeypatch.setattr(utils_mod.torch.cuda, "is_available", lambda: True, raising=False)
+    monkeypatch.setattr(utils_mod.torch.backends.cuda, "enable_cudnn_sdp", lambda flag: calls.append(flag), raising=False)
+    monkeypatch.setattr(utils_mod.torch.backends.cudnn, "version", lambda: 91900, raising=False)
+
+    # Hopper SM90 -> disabled
+    monkeypatch.setattr(utils_mod.torch.cuda, "get_device_capability", lambda: (9, 0), raising=False)
+    assert utils_mod.configure_cuda_sdpa_backends() is True
+    assert calls == [False]
+
+    # Blackwell SM100 -> disabled
+    calls.clear()
+    monkeypatch.setattr(utils_mod.torch.cuda, "get_device_capability", lambda: (10, 0), raising=False)
+    assert utils_mod.configure_cuda_sdpa_backends() is True
+    assert calls == [False]
+
+    # Ampere SM86 -> untouched
+    calls.clear()
+    monkeypatch.setattr(utils_mod.torch.cuda, "get_device_capability", lambda: (8, 6), raising=False)
+    assert utils_mod.configure_cuda_sdpa_backends() is False
+    assert calls == []
+
+    # Explicit opt-in override -> untouched
+    calls.clear()
+    monkeypatch.setenv("MERLINA_ENABLE_CUDNN_SDP", "1")
+    monkeypatch.setattr(utils_mod.torch.cuda, "get_device_capability", lambda: (9, 0), raising=False)
+    assert utils_mod.configure_cuda_sdpa_backends() is False
+    assert calls == []
+
+
+def test_nonfinite_loss_guard_aborts_after_consecutive_nans(monkeypatch):
+    """NonFiniteLossGuard should reset on finite steps and raise after N consecutive NaNs."""
+    from src.trainer_metrics import NonFiniteLossGuard
+
+    guard = NonFiniteLossGuard(max_consecutive=2)
+    guard.check(1, 1.2)
+    guard.check(2, float("nan"))
+    assert guard.consecutive == 1
+    guard.check(3, 0.9)
+    assert guard.consecutive == 0
+    guard.check(4, float("inf"))
+    assert guard.consecutive == 1
+    with pytest.raises(RuntimeError, match="non-finite loss.*2 consecutive"):
+        guard.check(5, float("nan"))
+
+    # Disabled when max_consecutive == 0
+    disabled = NonFiniteLossGuard(max_consecutive=0)
+    disabled.check(1, float("nan"))
+    disabled.check(2, float("nan"))
+    disabled.check(3, float("nan"))
+
+    # Env var default override
+    monkeypatch.setenv("MERLINA_MAX_NONFINITE_STEPS", "3")
+    env_guard = NonFiniteLossGuard()
+    assert env_guard.max_consecutive == 3
+
+

@@ -68,7 +68,7 @@ from dataset_handlers import (
 )
 from src.job_manager import JobManager
 from src.config_manager import strip_secrets
-from src.trainer_metrics import extract_extra_metrics, finite_or_none
+from src.trainer_metrics import NonFiniteLossGuard, extract_extra_metrics, finite_or_none
 from src.memory_guard import reclaim_cuda_cache
 from src.websocket_manager import websocket_manager
 from src.preflight_checks import is_local_model_path
@@ -88,6 +88,7 @@ from src.utils import (
     apply_weight_overlay,
     build_grimoire_config,
     calculate_effective_batch_size,
+    configure_cuda_sdpa_backends,
     copy_aux_tokenizer_files,
     patch_transformers_moe_device_strategies,
     fix_vlm_state_dict_on_disk,
@@ -832,6 +833,16 @@ class EvalMemoryTeardownCallback(TrainerCallback):
         _teardown_eval_memory()
 
 
+class NonFiniteLossGuardCallback(TrainerCallback):
+    """Abort training after consecutive non-finite loss steps."""
+
+    def __init__(self, max_consecutive: Optional[int] = None):
+        self._guard = NonFiniteLossGuard(max_consecutive=max_consecutive)
+
+    def on_step_end(self, trainer, step, loss, metrics):
+        self._guard.check(step, loss, distributed=False)
+
+
 # Trainer-side attribute names that commonly hold strong references back to
 # the model, optimizer state, or accelerator hooks. Clearing these before
 # `del trainer` is what actually lets `gc` reclaim the model — without it,
@@ -1488,6 +1499,7 @@ def run_training_sync(
 
         # Load model and tokenizer
         patch_transformers_moe_device_strategies()
+        configure_cuda_sdpa_backends()
         job_manager.update_job(job_id, status="loading_model", progress=0.1)
 
         # Determine if loading from object storage, a local path or HuggingFace.
@@ -1895,7 +1907,7 @@ def run_training_sync(
             ),
         )
 
-        callbacks = [WebSocketCallback(job_id, job_manager, event_loop)]
+        callbacks = [WebSocketCallback(job_id, job_manager, event_loop), NonFiniteLossGuardCallback()]
         from src.remote.checkpoints import remote_checkpoint_callback
         durable_checkpoint = remote_checkpoint_callback(job_id, job_manager)
         if durable_checkpoint is not None:

@@ -69,11 +69,12 @@ from src.model_families import (
     has_chat_encoder,
     resolve_target_modules,
 )
-from src.trainer_metrics import extract_extra_metrics, finite_or_none
+from src.trainer_metrics import NonFiniteLossGuard, extract_extra_metrics, finite_or_none
 from src.model_card import generate_wandb_run_name
 from src.utils import (
     apply_weight_overlay,
     build_grimoire_config,
+    configure_cuda_sdpa_backends,
     copy_aux_tokenizer_files,
     patch_transformers_moe_device_strategies,
     fix_vlm_state_dict_on_disk,
@@ -724,6 +725,16 @@ class EvalMemoryTeardownCallback(TrainerCallback):
         reclaim_cuda_cache(context="post-eval teardown")
 
 
+class NonFiniteLossGuardCallback(TrainerCallback):
+    """Abort training across all ranks after consecutive non-finite loss steps."""
+
+    def __init__(self, max_consecutive: int | None = None):
+        self._guard = NonFiniteLossGuard(max_consecutive=max_consecutive)
+
+    def on_step_end(self, trainer, step, loss, metrics):
+        self._guard.check(step, loss, distributed=True)
+
+
 def run_worker(args):
     """Main training logic executed by each DDP process."""
     # Install SIGTERM handler
@@ -814,6 +825,7 @@ def run_worker(args):
     try:
         memory_guard.install()
         patch_transformers_moe_device_strategies()
+        configure_cuda_sdpa_backends()
 
         # ---- Model loading ----
         if is_main and job_manager:
@@ -1247,7 +1259,7 @@ def run_worker(args):
             adafactor_clip_threshold=config.adafactor_clip_threshold,
         )
 
-        callbacks = []
+        callbacks = [NonFiniteLossGuardCallback()]
         from src.remote.checkpoints import remote_checkpoint_callback
         durable_checkpoint = remote_checkpoint_callback(args.job_id, job_manager)
         if durable_checkpoint is not None:
