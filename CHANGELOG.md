@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.5] - 2026-12-25
+
+### Changed
+
+- **Docker base image upgraded to PyTorch 2.11.0 CUDA 12.8 (`Dockerfile`).**
+  Brings native `torch.nn.functional.grouped_mm`, modern Triton for Hopper/Blackwell
+  `flash-linear-attention` kernels, native `CudaDeviceProperties.memory_clock_rate`,
+  and NCCL 2.26+ while keeping the same CUDA 12.8 driver baseline.
+
+### Fixed
+
+- **Distributed training observability & NCCL diagnostics (`src/training_runner.py`,
+  `src/worker_monitor.py`, `src/train_worker.py`).** Set
+  `TORCH_NCCL_ASYNC_ERROR_HANDLING=1` and `NCCL_DEBUG=WARN` on multi-GPU launches,
+  mirror worker stdout/stderr to `worker.log` so unexpected exits surface trailing
+  worker output in `job.error`, and record a step-1 progress heartbeat in
+  `ProgressCallback.on_step_end` even when `logging_steps > 1`.
+
 ## [3.2.4] - 2026-12-25
 
 ### Fixed

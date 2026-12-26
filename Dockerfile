@@ -27,7 +27,7 @@
 # submission when the kernels are absent, so a slow image is loud rather than
 # silent.
 # ---------------------------------------------------------------------------
-FROM pytorch/pytorch:2.8.0-cuda12.8-cudnn9-devel AS kernels
+FROM pytorch/pytorch:2.11.0-cuda12.8-cudnn9-devel AS kernels
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
@@ -41,7 +41,7 @@ RUN mkdir -p /wheels \
 # ---------------------------------------------------------------------------
 # Stage 2: the runtime image
 # ---------------------------------------------------------------------------
-FROM pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
+FROM pytorch/pytorch:2.11.0-cuda12.8-cudnn9-runtime
 
 # git: HuggingFace Hub downloads (store: models and swl:// datasets come from S3 instead)
 # curl: healthcheck

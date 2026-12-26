@@ -1174,6 +1174,11 @@ def run_training_distributed(
             env["WANDB_API_KEY"] = config.wandb_key
         if config.gpu_ids is not None:
             env["CUDA_VISIBLE_DEVICES"] = ",".join(str(g) for g in config.gpu_ids)
+        if num_gpus > 1:
+            # Surface NCCL collective errors instead of hanging silently until
+            # the 30-minute default watchdog timeout.
+            env.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+            env.setdefault("NCCL_DEBUG", "WARN")
 
         logger.info(f"Launching: {' '.join(cmd)}")
 
@@ -1193,12 +1198,26 @@ def run_training_distributed(
         except Exception:
             logger.exception(f"Could not persist worker pid for job {job_id}")
 
-        # Start a thread to log subprocess stdout
+        # Start a thread to log subprocess stdout and mirror it to worker.log
+        # so unexpected exits can surface the trailing lines in job.error.
+        worker_log_path = os.path.join(tmp_dir, "worker.log")
+
         def _log_stdout():
-            for raw_line in proc.stdout:
-                line = raw_line.decode("utf-8", errors="replace").rstrip()
-                if line:
-                    logger.info(f"[worker] {line}")
+            try:
+                log_fh = open(worker_log_path, "a", encoding="utf-8", errors="replace")
+            except OSError:
+                log_fh = None
+            try:
+                for raw_line in proc.stdout:
+                    line = raw_line.decode("utf-8", errors="replace").rstrip()
+                    if line:
+                        logger.info(f"[worker] {line}")
+                        if log_fh is not None:
+                            log_fh.write(line + "\n")
+                            log_fh.flush()
+            finally:
+                if log_fh is not None:
+                    log_fh.close()
 
         log_thread = threading.Thread(target=_log_stdout, daemon=True)
         log_thread.start()

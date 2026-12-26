@@ -195,6 +195,26 @@ def monitor_worker(
               returncode() if returncode else None, reattached)
 
 
+def _read_worker_log_tail(progress_file: Optional[str], max_lines: int = 12, max_chars: int = 1200) -> str:
+    """Return the last few non-empty lines from ``worker.log`` next to *progress_file*."""
+    if not progress_file:
+        return ""
+    log_path = os.path.join(os.path.dirname(progress_file), "worker.log")
+    if not os.path.isfile(log_path):
+        return ""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+        if not lines:
+            return ""
+        tail = " | ".join(lines[-max_lines:])
+        if len(tail) > max_chars:
+            tail = "..." + tail[-max_chars:]
+        return tail
+    except OSError:
+        return ""
+
+
 def _finalize(job_id, pid, progress_file, job_manager, event_loop, rc, reattached) -> None:
     try:
         job = job_manager.get_job(job_id)
@@ -204,6 +224,9 @@ def _finalize(job_id, pid, progress_file, job_manager, event_loop, rc, reattache
                 error += " after the server re-attached to it"
             if rc is not None:
                 error += f" (exit code {rc})"
+            log_tail = _read_worker_log_tail(progress_file)
+            if log_tail:
+                error += f" — last output: {log_tail}"
             logger.error(f"Job {job_id}: {error}")
             # Single write: whoever sees the terminal status must also see the
             # cleared pid, or the job looks finished yet still advertises a

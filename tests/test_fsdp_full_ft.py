@@ -569,3 +569,26 @@ def test_patch_transformers_moe_device_strategies_handles_torch28_props(monkeypa
     rbw, rnative = fake_moe._DEVICE_STRATEGIES["rocm"](torch.device("cuda:0"))
     assert rbw == 0.0
     assert rnative is False
+
+
+def test_worker_monitor_includes_worker_log_tail_on_unexpected_exit(tmp_path):
+    """Unexpected worker exit should include trailing lines from worker.log in job.error."""
+    from types import SimpleNamespace
+    from src.worker_monitor import _finalize
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    progress_file = str(run_dir / "progress.jsonl")
+    (run_dir / "worker.log").write_text("line 1\nNCCL WARN timeout\nRuntimeError: boom\n")
+
+    job_mgr = MagicMock()
+    job_mgr.get_job.return_value = SimpleNamespace(status="training")
+
+    _finalize("job-1", 1234, progress_file, job_mgr, None, 143, False)
+
+    job_mgr.update_job.assert_called_once()
+    err = job_mgr.update_job.call_args.kwargs["error"]
+    assert "exit code 143" in err
+    assert "NCCL WARN timeout" in err
+    assert "RuntimeError: boom" in err
+

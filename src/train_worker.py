@@ -338,7 +338,28 @@ class FileProgressCallback(TrainerCallback):
             logger.debug(f"Failed to write progress: {e}")
 
     def on_step_end(self, trainer, step, loss, metrics):
-        """Check for stop requests."""
+        """Record first-step heartbeat and check for stop requests."""
+        if step == 1 and trainer.max_steps:
+            progress = min(0.3 + 0.6 * (step / trainer.max_steps), 0.9)
+            record = {
+                "type": "metrics",
+                "current_step": step,
+                "total_steps": trainer.max_steps,
+                "progress": progress,
+            }
+            if loss is not None:
+                record["loss"] = float(loss)
+            self._write(record)
+            if self.job_manager:
+                update_data = {
+                    "current_step": step,
+                    "total_steps": trainer.max_steps,
+                    "progress": progress,
+                }
+                if loss is not None:
+                    update_data["loss"] = float(loss)
+                self.job_manager.update_job(self.job_id, **update_data)
+
         global _stop_requested
         if _stop_requested:
             logger.info(f"Stop requested for job {self.job_id} — stopping training")
