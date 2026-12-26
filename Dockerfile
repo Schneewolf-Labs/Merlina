@@ -29,8 +29,10 @@
 # ---------------------------------------------------------------------------
 FROM pytorch/pytorch:2.11.0-cuda12.8-cudnn9-devel AS kernels
 
+ENV PIP_BREAK_SYSTEM_PACKAGES=1
+
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends git python3-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /wheels \
@@ -43,12 +45,14 @@ RUN mkdir -p /wheels \
 # ---------------------------------------------------------------------------
 FROM pytorch/pytorch:2.11.0-cuda12.8-cudnn9-runtime
 
+ENV PIP_BREAK_SYSTEM_PACKAGES=1
+
 # git: HuggingFace Hub downloads (store: models and swl:// datasets come from S3 instead)
 # curl: healthcheck
-# gcc + libc6-dev: required by Triton at runtime to compile its CUDA driver shim
+# gcc + libc6-dev + python3-dev: required by Triton at runtime to compile its CUDA driver shim
 #   (used by flash-linear-attention, kernels-community/liger-kernels, torch.compile)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git curl gcc libc6-dev \
+    && apt-get install -y --no-install-recommends git curl gcc libc6-dev python3-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

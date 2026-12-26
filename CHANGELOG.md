@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.6] - 2026-12-25
+
+### Fixed
+
+- **PEP 668 / Ubuntu 24.04 Python packaging in PyTorch 2.11 Docker image (`Dockerfile`).**
+  Added `ENV PIP_BREAK_SYSTEM_PACKAGES=1` and `python3-dev` to both build and
+  runtime stages so `pip install` and `causal-conv1d` wheel builds succeed on
+  the Ubuntu 24.04 system Python shipped in `pytorch/pytorch:2.11.0-cuda12.8-cudnn9`.
+
 ## [3.2.5] - 2026-12-25
 
 ### Changed
