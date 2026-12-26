@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.3] - 2026-12-25
+
+### Fixed
+
+- **Docker worker `brotli` upgrade (`Dockerfile`).** Bumped the explicit `brotli` floor from
+  `>=1.1.0` to `>=1.2.0`. The base PyTorch conda image ships `brotli 1.1.0`, whose
+  `Decompressor.process()` does not accept the `output_buffer_limit` keyword argument required by
+  `httpx2` (`>=2.0`) when decoding brotli-compressed authenticated HuggingFace Hub responses.
+
 ## [3.2.2] - 2026-12-25
 
 ### Fixed

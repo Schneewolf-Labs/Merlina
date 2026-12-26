@@ -54,10 +54,11 @@ RUN apt-get update \
 WORKDIR /app
 
 # Install Python deps first so code changes don't bust the dependency layer.
-# Upgrade brotli>=1.1.0 over the base conda image's 1.0.9, which breaks
-# httpx2's BrotliDecoder (output_buffer_limit kwarg) on HF Hub downloads.
+# Upgrade brotli>=1.2.0 over the base conda image's 1.1.0, whose
+# Decompressor.process() lacks the output_buffer_limit kwarg required by
+# httpx2's BrotliDecoder on brotli-encoded authenticated HF Hub responses.
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt "brotli>=1.1.0"
+RUN pip install --no-cache-dir -r requirements.txt "brotli>=1.2.0"
 
 # Install the prebuilt kernel wheel if stage 1 produced one. Guarded so a failed
 # kernel build degrades speed, never the image.
