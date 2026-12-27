@@ -1076,22 +1076,6 @@ function confirm(message, title = 'Confirm') {
     return window.confirm(`${title}\n\n${message}`);
 }
 
-/**
- * Create sparkle effect (Easter egg)
- */
-function createSparkle(element) {
-    const sparkle = document.createElement('div');
-    sparkle.className = 'sparkle-effect';
-
-    const rect = element.getBoundingClientRect();
-    sparkle.style.left = `${rect.left + Math.random() * rect.width}px`;
-    sparkle.style.top = `${rect.top + rect.height}px`;
-
-    document.body.appendChild(sparkle);
-
-    setTimeout(() => sparkle.remove(), 1000);
-}
-
 export {
     Toast,
     LoadingManager,
@@ -1107,6 +1091,5 @@ export {
     formatMetricLabel,
     GPUDisplay,
     Tooltip,
-    confirm,
-    createSparkle
+    confirm
 };

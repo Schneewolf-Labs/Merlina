@@ -74,7 +74,7 @@ _TEMP_MOCKS = [
     'fastapi', 'fastapi.websockets',
     'dataset_handlers',
     'src.websocket_manager', 'src.job_manager', 'src.preflight_checks',
-    'src.utils', 'src.constants', 'src.exceptions', 'src.model_card',
+    'src.utils', 'src.constants', 'src.model_card',
     'src.job_queue',
 ]
 _INSERTED_MOCKS = [m for m in _TEMP_MOCKS if m not in sys.modules]

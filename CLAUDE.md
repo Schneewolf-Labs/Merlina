@@ -879,7 +879,7 @@ Validates configuration before training to prevent wasted GPU time.
 New modular training function with WebSocket integration.
 
 **Key features:**
-- `WebSocketCallback` - Custom TRL callback that broadcasts metrics
+- `WebSocketCallback` - Custom Grimoire callback (`TrainerCallback`) that broadcasts metrics
 - Async WebSocket updates during training
 - Better error handling and logging
 - GPU memory tracking
@@ -887,7 +887,7 @@ New modular training function with WebSocket integration.
 
 **Functions:**
 - `run_training_sync(job_id, config, job_manager, uploaded_datasets)` - Main training function
-- Called by FastAPI background tasks
+- Dispatched by the job queue worker (`JobQueue`)
 
 ## Project Structure
 
@@ -911,7 +911,9 @@ merlina/
 │   ├── base.py
 │   ├── loaders.py
 │   ├── formatters.py
-│   └── validators.py
+│   ├── messages_converter.py
+│   ├── deduplication.py
+│   └── factory.py
 ├── frontend/                     # Web UI
 ├── examples/                     # Example scripts
 ├── tests/                        # Test suite

@@ -34,7 +34,7 @@ from src.websocket_manager import websocket_manager
 
 from .artifacts import ArtifactStore, artifact_worker_env, store_for_job
 from .lifecycle import RemoteLifecycle, RemoteAlreadyClaimed, RemoteLeaseLost, terminate_confirmed
-from .plan import RemotePlanError, build_remote_plan
+from .plan import build_remote_plan
 from .providers import ComputeProvider, ProviderError, ProvisionRejected, get_provider
 from .spec import InstanceSpec, RemotePlan, StagePlan
 from .worker_client import (

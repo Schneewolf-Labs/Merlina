@@ -8,7 +8,6 @@ import os
 import gc
 import asyncio
 import torch
-import wandb
 import logging
 import json
 import re
@@ -17,27 +16,22 @@ from datetime import datetime
 from typing import Literal, Optional, Dict, Any, List, Union
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from datasets import load_dataset, Dataset
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     BitsAndBytesConfig,
 )
-from peft import LoraConfig, PeftModel, prepare_model_for_kbit_training
-from accelerate import Accelerator
+from peft import PeftModel
 
 # Import our custom dataset handling module
 from dataset_handlers import (
     DatasetPipeline,
-    HuggingFaceLoader,
-    LocalFileLoader,
-    UploadedDatasetLoader,
     get_formatter,
     create_loader_from_config,
     LoaderCreationError
@@ -67,7 +61,7 @@ from src.disk_manager import (
 from config import settings, resolve_hf_token, resolve_wandb_key, env_secret_status
 
 # Import version information
-from version import __version__, get_version_info, get_version_string
+from version import __version__, get_version_info
 
 # Setup logging
 logging.basicConfig(level=getattr(logging, settings.log_level.upper()))
@@ -1442,7 +1436,7 @@ else:
     async def root():
         return {
             "name": "Merlina",
-            "version": "1.0.0",
+            "version": __version__,
             "description": "Magical Model Training Backend",
             "message": "Frontend not found. Please add index.html, styles.css, and script.js to the 'frontend' directory"
         }
@@ -2123,7 +2117,6 @@ async def create_training_job(config: TrainingConfig, priority: Optional[str] = 
     """
     # Run pre-flight validation in a thread pool to avoid blocking when GPU is busy
     # This prevents timeouts when queuing jobs while training is running
-    validation_skipped = False
     try:
         is_valid, validation_results = await asyncio.wait_for(
             asyncio.to_thread(validate_config, config),
@@ -2134,7 +2127,6 @@ async def create_training_job(config: TrainingConfig, priority: Optional[str] = 
         # Allow queuing with a warning instead of blocking
         logger.warning("Validation timed out - GPU may be busy. Queueing job without full validation.")
         is_valid = True
-        validation_skipped = True
         validation_results = {
             "valid": True,
             "warnings": ["Pre-flight validation skipped (timeout) - GPU busy with training"],
@@ -2801,7 +2793,7 @@ async def websocket_endpoint(websocket: WebSocket, job_id: str):
         while True:
             try:
                 # Wait for any messages from client (heartbeat, etc.)
-                data = await websocket.receive_text()
+                await websocket.receive_text()
                 # Echo back as heartbeat acknowledgment
                 await websocket.send_json({"type": "heartbeat", "status": "ok"})
             except WebSocketDisconnect:
@@ -3805,17 +3797,6 @@ def get_dataset_columns(config: DatasetConfig):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/dataset/upload", tags=["Datasets"], summary="Upload a dataset (legacy)")
-async def upload_dataset(file: bytes = None, filename: str = None):
-    """Upload a dataset file"""
-    from fastapi import File, Form, UploadFile
-
-    # This endpoint needs to be called with multipart/form-data
-    # We'll create a proper version
-    pass
-
-
-# Proper upload endpoint with FastAPI's UploadFile
 from fastapi import File, Form, UploadFile as FastAPIUploadFile
 
 @app.post("/dataset/upload-file", tags=["Datasets"], summary="Upload a dataset file")
@@ -5766,7 +5747,6 @@ async def upload_existing_model(name: str, request: ModelUploadRequest):
     # lands (the upload itself re-resolves this the same way).
     from src.hf_namespaces import resolve_hub_repo_id
     resolved_repo_id = resolve_hub_repo_id(repo_id, request.hf_namespace)
-    commit_message = request.commit_message or f"Upload via Merlina (post-hoc)"
 
     # Build the allow_patterns for upload_folder based on the
     # include_* flags. We share this with _run_background_upload by
@@ -6285,7 +6265,6 @@ def main():
     """Start the Merlina server. Used by `python merlina.py` and the
     `merlina` console script (see merlina_cli.py)."""
     import uvicorn
-    from config import validate_cuda_visible_devices
 
     # Determine the URL for display
     display_url = settings.domain or f"http://localhost:{settings.port}"

@@ -14,9 +14,7 @@ import os
 import gc
 import sys
 import json
-import time
 import shutil
-import signal
 import tempfile
 import subprocess
 import torch
@@ -24,9 +22,8 @@ import wandb
 import logging
 import asyncio
 import threading
-from datetime import datetime
 from pathlib import Path
-from typing import Optional, Dict, Any, Callable
+from typing import Optional, Any
 
 from transformers import (
     AutoConfig,
@@ -44,7 +41,7 @@ except ImportError:
         from transformers import AutoModelForVision2Seq as AutoModelForVLM
     except ImportError:
         AutoModelForVLM = None
-from peft import LoraConfig, PeftModel, AutoPeftModelForCausalLM
+from peft import LoraConfig
 from grimoire import GrimoireTrainer, TrainingConfig, TrainerCallback
 from grimoire.losses import SFTLoss, ORPOLoss, DPOLoss, SimPOLoss, CPOLoss, IPOLoss, KTOLoss
 from src.prompt_budget import (
@@ -58,9 +55,6 @@ from src.worker_monitor import monitor_worker
 
 from dataset_handlers import (
     DatasetPipeline,
-    HuggingFaceLoader,
-    LocalFileLoader,
-    UploadedDatasetLoader,
     formatter_options,
     get_formatter,
     get_chat_template_for_format,
@@ -87,13 +81,10 @@ from src.checkpoint_policy import (
 from src.utils import (
     apply_weight_overlay,
     build_grimoire_config,
-    calculate_effective_batch_size,
     configure_cuda_sdpa_backends,
     copy_aux_tokenizer_files,
     patch_transformers_moe_device_strategies,
-    fix_vlm_state_dict_on_disk,
     get_num_gpus,
-    get_torch_dtype,
 )
 
 logger = logging.getLogger(__name__)
@@ -1276,30 +1267,6 @@ def run_training_distributed(
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-async def run_training_async(
-    job_id: str,
-    config: Any,
-    job_manager: JobManager,
-    uploaded_datasets: dict
-) -> None:
-    """
-    Async wrapper for training to enable WebSocket updates.
-
-    Runs the synchronous training function in a thread pool executor
-    to avoid blocking the event loop.
-
-    Args:
-        job_id: Unique job identifier
-        config: Training configuration
-        job_manager: JobManager instance
-        uploaded_datasets: Dictionary of uploaded datasets
-    """
-    loop = asyncio.get_running_loop()
-    await loop.run_in_executor(
-        None, run_training_sync, job_id, config, job_manager, uploaded_datasets, loop
-    )
-
-
 def _resolve_sibling_runner(config: Any):
     """Pick the right model-family runner for this job, or None for the
     default in-line text path.
@@ -1467,7 +1434,7 @@ def run_training_sync(
                 # Try flash_attention_2 for Ampere+ GPUs (compute capability >= 8)
                 if compute_cap >= 8:
                     try:
-                        import flash_attn
+                        import flash_attn  # noqa: F401
                         attn_implementation = "flash_attention_2"
                         logger.info("Auto-selected flash_attention_2 (Ampere+ GPU detected)")
                     except ImportError:
@@ -2088,7 +2055,6 @@ def run_training_sync(
                 merge_artifact.release()
 
         # ---- Background GGUF export ----
-        gguf_thread_started = False
         try:
             if wants_gguf:
                 logger.info("🔮 Starting background GGUF export thread...")
@@ -2100,7 +2066,6 @@ def run_training_sync(
                     daemon=False,
                 )
                 gguf_thread.start()
-                gguf_thread_started = True
         except Exception as gguf_setup_err:
             logger.error(
                 f"❌ Failed to start GGUF export for job {job_id}: {gguf_setup_err}",

@@ -29,7 +29,6 @@ from .formatters import (
     get_chat_template_for_format,
     CHAT_TEMPLATES,
 )
-from .validators import validate_dataset_schema, DatasetValidationError
 from .deduplication import (
     has_duplicates,
     count_duplicates,
@@ -76,8 +75,6 @@ __all__ = [
     'get_formatter',
     'get_chat_template_for_format',
     'CHAT_TEMPLATES',
-    'validate_dataset_schema',
-    'DatasetValidationError',
     'create_loader',
     'create_loader_from_config',
     'create_pipeline_from_config',

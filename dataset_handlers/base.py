@@ -4,7 +4,7 @@ Base classes for dataset handling
 
 import os
 from abc import ABC, abstractmethod
-from typing import Any, Optional, Callable
+from typing import Any, Optional
 from datasets import Dataset, concatenate_datasets
 import logging
 from .messages_converter import has_messages_format, convert_messages_dataset
@@ -439,10 +439,6 @@ class DatasetPipeline:
         dataset = dataset.map(override_system, desc="Applying system prompt override")
         return dataset
 
-    def _apply_column_mapping(self, dataset: Dataset) -> Dataset:
-        """Apply column name mapping to dataset using self.column_mapping"""
-        return self._apply_column_mapping_with(dataset, self.column_mapping)
-
     @staticmethod
     def _apply_column_mapping_with(dataset: Dataset, column_mapping: dict) -> Dataset:
         """Apply column name mapping to dataset"""
@@ -458,7 +454,6 @@ class DatasetPipeline:
             required_columns = {'prompt', 'chosen'}
         else:
             required_columns = {'prompt', 'chosen', 'rejected'}
-        optional_columns = {'system', 'reasoning', 'rejected'}
 
         available_columns = set(dataset.column_names)
         missing_required = required_columns - available_columns

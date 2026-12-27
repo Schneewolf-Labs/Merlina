@@ -51,12 +51,11 @@ The legacy URLs `/api/docs` and `/api/redoc` redirect to `/docs` and `/redoc`.
 
 ## Authentication
 
-**Current Version:** No authentication required (v1.1.0)
+Self-hosted Merlina (`merlina.py`) has no built-in authentication. For exposed deployments:
+- Place Merlina behind an authenticating reverse proxy (nginx, Caddy, Cloudflare Access, Tailscale, etc.)
+- Restrict `CORS_ORIGINS` in `.env`
 
-For production deployments, it is recommended to:
-- Use reverse proxy with authentication (nginx, Caddy, etc.)
-- Restrict `CORS_ORIGINS` in `.env` file
-- Implement API key authentication if needed
+The hosted Wishcraft control plane (`src/hosted/`) uses Bearer session authentication — see [docs/dev/hosted-identity.md](docs/dev/hosted-identity.md).
 
 ---
 
@@ -1433,6 +1432,25 @@ errors or can't be reached. The web UI's **Try it** box uses this.
 
 ---
 
+### Additional Endpoint Groups
+
+Beyond the core endpoints detailed above, Merlina exposes additional endpoint groups (inspect full live request/response schemas at `/docs` or `/openapi.json`):
+
+- **System & Diagnostics:** `GET /health`, `GET /version`, `GET /env/secrets`, `GET /llama-cpp/status`
+- **Presets:** `GET /presets`, `GET /presets/{training_mode}`
+- **Models, Artifacts & Export:** `GET /models/local`, `POST /model/layers`, `GET /models/{name}/artifacts`, `DELETE /models/{name}/artifacts`, `GET /models/{name}/upload-state`, `POST /models/{name}/upload`, `POST /models/{name}/publish`, `POST /models/{name}/export-gguf`
+- **Jobs (extended):** `GET /jobs/{job_id}/config`, `POST /jobs/{job_id}/retry`, `POST /jobs/{job_id}/upload`, `GET /jobs/{job_id}/samples`
+- **Datasets (extended):** `POST /dataset/stats`, `POST /dataset/uploads/{dataset_id}/store`, `DELETE /dataset/uploads/{dataset_id}`, `POST /dataset/cleanup`, `POST /dataset/upload-images`, `GET /dataset/preview-images`, `GET /dataset/image-content`, `POST /dataset/save-jsonl`
+- **Configs (extended):** `POST /configs/decode-image`, `POST /configs/decode-text`
+- **Local Inference:** `GET /inference/models`, `POST /inference/load`, `POST /inference/unload`, `GET /inference/status`, `POST /inference/chat`
+- **Model Merging:** `GET /merge/methods`, `POST /merge/preview`, `POST /merge`
+- **Diffusion:** `GET /diffusion/loras`, `POST /diffusion/generate`
+- **Disk & Cleanup:** `GET /disk/analysis`, `POST /disk/cleanup`, `GET /disk/hf-cache`, `POST /disk/hf-cache/delete`, `POST /disk/models/delete`, `GET /disk/artifacts`, `POST /disk/artifacts/gguf/delete`, `POST /disk/artifacts/wandb/clear`, `GET /cleanup/status`, `POST /cleanup/artifacts`
+- **Object Storage Tiers:** `GET /storage/tiers`, `GET/POST /storage/buckets`, `GET /storage/buckets/info`, `POST /storage/buckets/delete`, `GET /storage/ls`, `GET /storage/du`, `GET /storage/object`, `GET /storage/preview`, `GET /storage/download`, `GET/POST /storage/sync`, `GET /storage/sync/{job_id}`, `POST /storage/sync/{job_id}/cancel`, `POST /storage/delete`
+- **Remote Training:** `GET /remote/offers`, `POST /remote/plan`
+
+---
+
 ## WebSocket API
 
 ### Connect to Job Updates
@@ -2002,20 +2020,7 @@ For production deployments, consider implementing:
 
 ## Changelog
 
-### Version 1.1.0
-- Added persistent job storage with SQLite
-- Added WebSocket real-time updates
-- Added pre-flight validation
-- Added job queue with priority support
-- Added GPU management endpoints
-- Added configuration management
-- Added model tokenizer preloading
-
-### Version 1.0.0
-- Initial API release
-- Basic training job management
-- Dataset loading and formatting
-- HuggingFace Hub integration
+See [CHANGELOG.md](CHANGELOG.md) for the complete version history.
 
 ---
 

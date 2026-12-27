@@ -8,7 +8,7 @@ Provides functions to:
 """
 
 import os
-from typing import List, Dict, Optional
+from typing import List, Optional
 import logging
 
 logger = logging.getLogger(__name__)
