@@ -12,7 +12,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Optional, Union, List, Dict
+from typing import Optional, Union, Dict
 import logging
 
 from datasets import load_dataset, Dataset

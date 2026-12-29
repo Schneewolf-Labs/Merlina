@@ -4,22 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Merlina is a magical LLM training system with support for ORPO, DPO, SimPO, CPO, IPO, KTO, and SFT training modes. It provides a delightful wizard-themed web interface for fine-tuning language models with LoRA adapters. The system supports flexible dataset loading from multiple sources and automatic chat template formatting.
+Merlina (`v3.2.9`, codename **Wishcraft**) is a magical model training system supporting 7 text LLM modes (ORPO, DPO, SimPO, CPO, IPO, KTO, and SFT), vision-language models (Artemis), and diffusion image LoRAs (Atelier). It provides a wizard-themed web interface backed by FastAPI, SQLite job persistence, WebSocket streaming, and Grimoire/Atelier training runners.
 
-**New in v1.3:**
-- **Messages Format Support**: Automatic detection and conversion of common chat dataset format with multi-turn conversation support
-
-**New in v1.2:**
-- **SFT Mode**: Train with only chosen responses (rejected field not required)
-- Dynamic UI that adapts based on selected training mode
-
-**New in v1.1:**
-- Persistent job storage with SQLite database
-- Real-time WebSocket updates during training
-- Pre-flight validation to catch errors before training
-- Detailed metrics tracking and history
-- Support for both HuggingFace model IDs and local model directories
-- Private/public repository control for HuggingFace Hub uploads
+**Core Capabilities:**
+- **Training:** LoRA / 4-bit QLoRA, multi-GPU FSDP full fine-tuning (`fsdp_full_ft`, `freeze_modules`, `weight_overlays`), Qwen4 PLE CPU offload, cuDNN SDPA SM90+ guard, and native FP8/FP4 model support (e.g. DeepSeek-V4)
+- **Datasets:** HuggingFace Hub, internal S3/MinIO/R2 store (`swl://`), uploaded files (JSON/JSONL/CSV/Parquet/images), local paths, automatic `messages` conversion, and tokenizer-native chat formatting
+- **Storage & Publishing:** Multi-tier S3/MinIO/R2 storage (`store:<name>`), automatic Hub mirroring, HuggingFace Hub uploads (public/private), and Kessel model merging
+- **Remote Execution:** Spend-capped RunPod GPU training & vLLM remote inference, Tinker hosted LoRA training (`merlina tinker export`), and the Wishcraft hosted control plane (`src/hosted/`)
+- **Export & Local Inference:** Post-hoc GGUF conversion/quantization via `llama.cpp`, local transformers & `llama-server` chat inference, and disk/artifact management
+- **Operations & Reliability:** Persistent SQLite job storage, priority queues, detached subprocess workers with restart reattachment, pre-flight validation, and live WebSocket metrics
 
 ## Project Spirit
 
@@ -301,7 +294,7 @@ Merlina supports both text-only LLMs and vision-language models (VLMs). The `mod
 
 **Implementation**: `_detect_is_vlm()` and `_get_auto_model_class()` in `src/training_runner.py`. Both model loading (for training) and model reloading (for LoRA merge before upload) use the correct class.
 
-### Job Queue System (v1.1)
+### Job Queue System
 
 Jobs are managed through a priority queue system with configurable concurrency:
 
@@ -812,7 +805,7 @@ LoRA parameters are in `LoraConfig`:
 - `lora_alpha` - Scaling factor (typically 2x rank)
 - `target_modules` - Which layers to apply LoRA (q_proj, v_proj, etc.)
 
-## New Features (v1.1)
+## Core Runtime Subsystems
 
 ### Persistent Job Storage (job_manager.py)
 
@@ -879,7 +872,7 @@ Validates configuration before training to prevent wasted GPU time.
 New modular training function with WebSocket integration.
 
 **Key features:**
-- `WebSocketCallback` - Custom TRL callback that broadcasts metrics
+- `WebSocketCallback` - Custom Grimoire callback (`TrainerCallback`) that broadcasts metrics
 - Async WebSocket updates during training
 - Better error handling and logging
 - GPU memory tracking
@@ -887,34 +880,55 @@ New modular training function with WebSocket integration.
 
 **Functions:**
 - `run_training_sync(job_id, config, job_manager, uploaded_datasets)` - Main training function
-- Called by FastAPI background tasks
+- Dispatched by the job queue worker (`JobQueue`)
 
 ## Project Structure
 
 ```
 merlina/
 ├── merlina.py                    # Main FastAPI application
+├── merlina_cli.py                # `merlina` CLI (serve, models, datasets, storage, tinker, config)
+├── mcp_server.py                 # `merlina-mcp` Model Context Protocol server
 ├── config.py                     # Configuration management
+├── storage_tiers.py              # Multi-tier S3/MinIO/R2 configuration
+├── env_migration.py              # 2.x -> 3.x .env migration helper
+├── version.py                    # Single source of truth for version metadata
+├── bump_version.py               # SemVer bumping helper
+├── Dockerfile                    # Training container (PyTorch 2.11 / CUDA 12.8)
+├── Dockerfile.serve              # Remote vLLM inference worker container
 ├── .env                          # User configuration (gitignored)
 ├── .env.example                  # Configuration template
-├── src/                          # Source modules (v1.1)
-│   ├── job_manager.py           # Job persistence (SQLite, WAL)
-│   ├── job_queue.py             # Priority queue + worker threads
-│   ├── worker_monitor.py        # Subprocess progress/stop/exit loop
-│   ├── worker_reattach.py       # Re-adopt workers after a restart
-│   ├── websocket_manager.py     # WebSocket manager
-│   ├── preflight_checks.py      # Validation
-│   ├── training_runner.py       # Text-LLM training (Grimoire) + sibling dispatcher
-│   ├── training_runner_vlm.py   # Artemis VLM training (Grimoire-driven)
-│   └── training_runner_diffusion.py  # Diffusion image-LoRA training (Atelier-driven)
+├── src/                          # Source modules
+│   ├── job_manager.py            # Job persistence (SQLite, WAL)
+│   ├── job_queue.py              # Priority queue + worker threads
+│   ├── worker_monitor.py         # Subprocess progress/stop/exit loop
+│   ├── worker_reattach.py        # Re-adopt workers after a restart
+│   ├── websocket_manager.py      # WebSocket manager
+│   ├── preflight_checks.py       # Pre-flight validation
+│   ├── train_worker.py           # Distributed / multi-GPU FSDP training subprocess worker
+│   ├── training_runner.py        # Text-LLM training (Grimoire) + sibling dispatcher
+│   ├── training_runner_vlm.py    # Artemis VLM training (Grimoire-driven)
+│   ├── training_runner_diffusion.py  # Diffusion image-LoRA training (Atelier-driven)
+│   ├── gguf_exporter.py          # LoRA merge + GGUF convert/quantize pipeline
+│   ├── llama_cpp_resolver.py     # llama.cpp binary discovery
+│   ├── llama_server.py           # llama-server subprocess inference backend
+│   ├── kessel_merge.py           # Model merging (SLERP/TIES/DARE/linear) + quantized merge
+│   ├── disk_manager.py           # Disk analysis & safe deletion
+│   ├── model_artifacts.py        # Artifact inventory & safe deletion
+│   ├── remote/                   # Remote training & inference (RunPod, Tinker, vLLM, S3 artifacts)
+│   └── hosted/                   # Wishcraft hosted control plane (identity, billing, advisor)
 ├── dataset_handlers/             # Dataset pipeline
 │   ├── base.py
 │   ├── loaders.py
+│   ├── internal_store.py         # S3/MinIO/R2 dataset store (`swl://`)
 │   ├── formatters.py
-│   └── validators.py
-├── frontend/                     # Web UI
-├── examples/                     # Example scripts
-├── tests/                        # Test suite
+│   ├── messages_converter.py
+│   ├── deduplication.py
+│   └── factory.py
+├── frontend/                     # Web UI (no build step)
+├── docs/                         # User guides, developer design docs & runbooks
+├── examples/                     # Example scripts & JSON configs
+├── tests/                        # Python (pytest) & frontend (Node/Playwright) tests
 └── data/                         # Runtime data
     └── jobs.db                   # SQLite database
 ```

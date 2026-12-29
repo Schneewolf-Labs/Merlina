@@ -1,8 +1,8 @@
 # Merlina 3 — Wishcraft ✨
 
-Status: development implementation, started 2026-10-11. The source version is
-`3.0.0`; the stacked implementation covers M3-01 through M3-08 for an
-operator-controlled pilot. This is not a published release or available hosted
+Status: development implementation, started 2026-10-11 (introduced in `3.0.0`,
+current source version `3.2.9`). The stacked implementation covers M3-01
+through M3-08 for an operator-controlled pilot. This is not an available hosted
 service. The release name is **Wishcraft**: a friendly magician helping
 turn a goal into a working model. Preserve the cute, magical personality while
 making execution dependable and the hosted experience easier to use.

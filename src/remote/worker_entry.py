@@ -431,7 +431,7 @@ def _run_train_with_inputs(payload, runtime_config, job_manager, state):
     if artifacts_out:
         store = _resolve_store(payload)
         for artifact in artifacts_out:
-            retry(lambda: store.push_dir(output_dir, artifact), f"artifact {artifact!r}")
+            retry(lambda a=artifact: store.push_dir(output_dir, a), f"artifact {artifact!r}")
             state.add_artifact(artifact)
     if payload.get("direct_push_to_hub"):
         full_repo_id = retry(
@@ -484,7 +484,7 @@ def run_merge_stage(payload: Dict[str, Any], job_manager: JobManager,
         state.add_artifact(f"hub:{full_repo_id}")
     else:
         for artifact in payload.get("artifacts_out") or ["merged"]:
-            retry(lambda: store.push_dir(merged_dir, artifact), f"artifact {artifact!r}")
+            retry(lambda a=artifact: store.push_dir(merged_dir, a), f"artifact {artifact!r}")
             state.add_artifact(artifact)
     if payload.get("publish_store"):
         from src.store_publish import publish_to_store

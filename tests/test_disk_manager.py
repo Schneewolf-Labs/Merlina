@@ -301,6 +301,8 @@ def test_delete_gguf_protects_loaded_and_traversal():
         res = delete_gguf_files(models, [
             {"model": "big-model", "file": "big-model.q8_0.gguf"},   # loaded
             {"model": "../etc", "file": "x.gguf"},                    # traversal
+            {"model": "..", "file": "escape.gguf"},                   # parent traversal
+            {"model": ".", "file": "dot.gguf"},                       # current dir
             {"model": "big-model", "file": "big-model.q4_k_m.gguf"},  # ok
         ], apply=True, loaded_gguf=str(loaded))
         deleted = {(d["model"], d["file"]) for d in res["deleted"]}
@@ -309,6 +311,8 @@ def test_delete_gguf_protects_loaded_and_traversal():
         assert loaded.exists()  # loaded one untouched
         assert reasons[("big-model", "big-model.q8_0.gguf")] == "loaded for inference"
         assert reasons[("../etc", "x.gguf")] == "invalid name"
+        assert reasons[("..", "escape.gguf")] == "invalid name"
+        assert reasons[(".", "dot.gguf")] == "invalid name"
         print("✓ delete_gguf refuses loaded + traversal, deletes the rest")
 
 

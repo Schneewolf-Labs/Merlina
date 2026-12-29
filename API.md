@@ -1,6 +1,6 @@
 # Merlina API Documentation
 
-**Version:** 1.1.0
+**Version:** 3.2.9 (Wishcraft)
 **Base URL:** `http://localhost:8000` (configurable via `.env`)
 
 ## Table of Contents
@@ -27,15 +27,16 @@
 
 ## Overview
 
-The Merlina API provides a comprehensive interface for training language models using ORPO (Odds Ratio Preference Optimization) with LoRA adapters. The API supports:
+The Merlina API provides a comprehensive interface for fine-tuning language models (ORPO, DPO, SimPO, CPO, IPO, KTO, and SFT), vision-language models (Artemis), and diffusion image LoRAs (Atelier) with LoRA/QLoRA or multi-GPU FSDP full fine-tuning. The API supports:
 
-- **Training Job Management:** Create, monitor, and control training jobs
-- **Job Queue:** Priority-based job queue with configurable concurrency
-- **Real-time Updates:** WebSocket connections for live training progress
-- **Dataset Management:** Load from HuggingFace, local files, or upload custom datasets
-- **GPU Management:** Monitor and select GPUs for training
-- **Configuration Management:** Save and reuse training configurations
-- **Persistent Storage:** All jobs persisted in SQLite database
+- **Training Job Management:** Create, monitor, stop, retry, and inspect training jobs
+- **Job Queue:** Priority-based local and remote job queues with configurable concurrency
+- **Real-time Updates:** WebSocket connections for live training, export, and chat streaming
+- **Dataset Management:** Load from HuggingFace, S3/MinIO/R2 (`swl://`), local files, or uploads
+- **GPU & Remote Execution:** Local GPU monitoring plus spend-capped RunPod and Tinker runs, and remote vLLM serving
+- **Export, Merge & Inference:** Post-hoc GGUF export, Kessel model merging, Hub/store publishing, and local transformers/`llama-server` inference
+- **Configuration Management:** Save, share (including config PNG/QR), and reuse training configurations
+- **Persistent Storage:** All jobs and metrics persisted in SQLite (`./data/jobs.db`)
 
 ### Interactive API Documentation
 
@@ -51,12 +52,11 @@ The legacy URLs `/api/docs` and `/api/redoc` redirect to `/docs` and `/redoc`.
 
 ## Authentication
 
-**Current Version:** No authentication required (v1.1.0)
+Self-hosted Merlina (`merlina.py`) has no built-in authentication. For exposed deployments:
+- Place Merlina behind an authenticating reverse proxy (nginx, Caddy, Cloudflare Access, Tailscale, etc.)
+- Restrict `CORS_ORIGINS` in `.env`
 
-For production deployments, it is recommended to:
-- Use reverse proxy with authentication (nginx, Caddy, etc.)
-- Restrict `CORS_ORIGINS` in `.env` file
-- Implement API key authentication if needed
+The hosted Wishcraft control plane (`src/hosted/`) uses Bearer session authentication — see [docs/dev/hosted-identity.md](docs/dev/hosted-identity.md).
 
 ---
 
@@ -139,12 +139,14 @@ Returns basic API information and available endpoints.
 ```json
 {
   "name": "Merlina",
-  "version": "1.0.0",
+  "version": "3.2.9",
   "description": "Magical Model Training Backend",
   "endpoints": {
     "POST /train": "Start a new training job",
     "GET /status/{job_id}": "Get job status",
     "GET /jobs": "List all jobs",
+    "GET /version": "Get version information",
+    "GET /health": "Health check for monitoring",
     "GET /docs": "Interactive API documentation (Swagger UI)",
     "GET /redoc": "API documentation (ReDoc)",
     "GET /openapi.json": "OpenAPI specification"
@@ -1433,6 +1435,25 @@ errors or can't be reached. The web UI's **Try it** box uses this.
 
 ---
 
+### Additional Endpoint Groups
+
+Beyond the core endpoints detailed above, Merlina exposes additional endpoint groups (inspect full live request/response schemas at `/docs` or `/openapi.json`):
+
+- **System & Diagnostics:** `GET /health`, `GET /version`, `GET /env/secrets`, `GET /llama-cpp/status`
+- **Presets:** `GET /presets`, `GET /presets/{training_mode}`
+- **Models, Artifacts & Export:** `GET /models/local`, `POST /model/layers`, `GET /models/{name}/artifacts`, `DELETE /models/{name}/artifacts`, `GET /models/{name}/upload-state`, `POST /models/{name}/upload`, `POST /models/{name}/publish`, `POST /models/{name}/export-gguf`
+- **Jobs (extended):** `GET /jobs/{job_id}/config`, `POST /jobs/{job_id}/retry`, `POST /jobs/{job_id}/upload`, `GET /jobs/{job_id}/samples`
+- **Datasets (extended):** `POST /dataset/stats`, `POST /dataset/uploads/{dataset_id}/store`, `DELETE /dataset/uploads/{dataset_id}`, `POST /dataset/cleanup`, `POST /dataset/upload-images`, `GET /dataset/preview-images`, `GET /dataset/image-content`, `POST /dataset/save-jsonl`
+- **Configs (extended):** `POST /configs/decode-image`, `POST /configs/decode-text`
+- **Local Inference:** `GET /inference/models`, `POST /inference/load`, `POST /inference/unload`, `GET /inference/status`, `POST /inference/chat`
+- **Model Merging:** `GET /merge/methods`, `POST /merge/preview`, `POST /merge`
+- **Diffusion:** `GET /diffusion/loras`, `POST /diffusion/generate`
+- **Disk & Cleanup:** `GET /disk/analysis`, `POST /disk/cleanup`, `GET /disk/hf-cache`, `POST /disk/hf-cache/delete`, `POST /disk/models/delete`, `GET /disk/artifacts`, `POST /disk/artifacts/gguf/delete`, `POST /disk/artifacts/wandb/clear`, `GET /cleanup/status`, `POST /cleanup/artifacts`
+- **Object Storage Tiers:** `GET /storage/tiers`, `GET/POST /storage/buckets`, `GET /storage/buckets/info`, `POST /storage/buckets/delete`, `GET /storage/ls`, `GET /storage/du`, `GET /storage/object`, `GET /storage/preview`, `GET /storage/download`, `GET/POST /storage/sync`, `GET /storage/sync/{job_id}`, `POST /storage/sync/{job_id}/cancel`, `POST /storage/delete`
+- **Remote Training:** `GET /remote/offers`, `POST /remote/plan`
+
+---
+
 ## WebSocket API
 
 ### Connect to Job Updates
@@ -1991,7 +2012,7 @@ response = requests.post(f"{BASE_URL}/train", json=config)
 
 ## Rate Limits & Quotas
 
-**Current Version:** No rate limits implemented (v1.1.0)
+**Current Version:** No rate limits implemented on the self-hosted server (the Wishcraft hosted app enforces per-account quotas and budget reservations).
 
 For production deployments, consider implementing:
 - Request rate limiting
@@ -2002,20 +2023,7 @@ For production deployments, consider implementing:
 
 ## Changelog
 
-### Version 1.1.0
-- Added persistent job storage with SQLite
-- Added WebSocket real-time updates
-- Added pre-flight validation
-- Added job queue with priority support
-- Added GPU management endpoints
-- Added configuration management
-- Added model tokenizer preloading
-
-### Version 1.0.0
-- Initial API release
-- Basic training job management
-- Dataset loading and formatting
-- HuggingFace Hub integration
+See [CHANGELOG.md](CHANGELOG.md) for the complete version history.
 
 ---
 

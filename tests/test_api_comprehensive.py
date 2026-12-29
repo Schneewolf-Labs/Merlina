@@ -680,7 +680,7 @@ class TestDatasetManagement:
 
     def test_preview_dataset_huggingface(self, client, mock_dataset_pipeline, mock_dataset_loader):
         """Test POST /dataset/preview for HuggingFace dataset"""
-        with patch('merlina.HuggingFaceLoader', return_value=mock_dataset_loader), \
+        with patch('merlina.create_loader_from_config', return_value=mock_dataset_loader), \
              patch('merlina.DatasetPipeline', return_value=mock_dataset_pipeline):
             config = {
                 "source": {
@@ -727,7 +727,7 @@ class TestDatasetManagement:
     def test_preview_dataset_uploaded(self, client, mock_dataset_pipeline, mock_dataset_loader):
         """Test POST /dataset/preview for uploaded dataset"""
         with patch('merlina.uploaded_datasets', {"test_id": (b"data", "test.json")}), \
-             patch('merlina.UploadedDatasetLoader', return_value=mock_dataset_loader), \
+             patch('merlina.create_loader_from_config', return_value=mock_dataset_loader), \
              patch('merlina.DatasetPipeline', return_value=mock_dataset_pipeline):
 
             config = {
@@ -760,7 +760,7 @@ class TestDatasetManagement:
 
     def test_preview_formatted_dataset(self, client, mock_dataset_pipeline, mock_dataset_loader):
         """Test POST /dataset/preview-formatted endpoint"""
-        with patch('merlina.HuggingFaceLoader', return_value=mock_dataset_loader), \
+        with patch('merlina.create_loader_from_config', return_value=mock_dataset_loader), \
              patch('merlina.DatasetPipeline', return_value=mock_dataset_pipeline):
             config = {
                 "source": {
@@ -785,7 +785,7 @@ class TestDatasetManagement:
 
     def test_preview_formatted_tokenizer_without_cache(self, client, mock_dataset_pipeline, mock_dataset_loader):
         """Test POST /dataset/preview-formatted with tokenizer format but no cache"""
-        with patch('merlina.HuggingFaceLoader', return_value=mock_dataset_loader), \
+        with patch('merlina.create_loader_from_config', return_value=mock_dataset_loader), \
              patch('merlina.DatasetPipeline', return_value=mock_dataset_pipeline):
             config = {
                 "source": {

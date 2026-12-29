@@ -8,7 +8,6 @@ Train LLMs with ORPO, DPO, SimPO, CPO, IPO, KTO, and SFT using a delightful web 
 [![Quick Tests](https://github.com/Schneewolf-Labs/Merlina/actions/workflows/quick-test.yml/badge.svg)](https://github.com/Schneewolf-Labs/Merlina/actions/workflows/quick-test.yml)
 [![codecov](https://codecov.io/gh/Schneewolf-Labs/Merlina/branch/main/graph/badge.svg)](https://codecov.io/gh/Schneewolf-Labs/Merlina)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![API Coverage](https://img.shields.io/badge/API%20Coverage-100%25-brightgreen.svg)](tests/TEST_SUMMARY.md)
 
 ## Merlina 3 — Wishcraft ✨
 
@@ -48,16 +47,17 @@ advisor calls are disabled by default, and the public service at
 ## Features
 
 - 🎨 **Beautiful Web Interface** - Cute wizard-themed UI with animations
-- 🧪 **7 Training Modes** - ORPO, DPO, SimPO, CPO, IPO, KTO, and SFT
+- 🧪 **7 Text Modes + VLM & Diffusion** - ORPO, DPO, SimPO, CPO, IPO, KTO, SFT, vision-language models (Artemis), and image LoRAs (Atelier)
+- ⚡ **LoRA, QLoRA & Multi-GPU FSDP** - 4-bit QLoRA on consumer GPUs, full-parameter FSDP across multi-GPU nodes, `freeze_modules`, weight overlays, and Qwen4 PLE CPU offload
 - 💬 **Messages Format Support** - Automatic detection and conversion of common chat dataset formats
 - 📚 **Flexible Datasets** - HuggingFace, your own object store (`swl://`), upload files (JSON/CSV/Parquet), or local paths
 - 🗄️ **Self-hosted Storage** - MinIO/R2 tiers for datasets, base models (`store:<name>`), run artifacts and published models, with Hub mirroring on first use
 - 📝 **Multiple Formats** - ChatML, Llama 3, Mistral, custom templates, or **automatic tokenizer-based formatting**
 - 🤖 **Tokenizer Format** - Automatically uses the model's native chat template
-- 🗜️ **4-bit Quantization** - Train large models on consumer GPUs
 - 🪄 **GGUF Export** - Quantize any trained model to GGUF via llama.cpp (Q4_K_M, Q5_K_M, Q8_0, F16, and more)
+- 🔀 **Model Merging** - Kessel-powered merges (SLERP, TIES, DARE, linear, and block-FP8/FP4 LoRA merges)
 - 🔮 **llama-server Inference** - Swap between transformers (base + LoRA) and a llama-server GGUF backend from the UI
-- ☁️ **Remote Training & Inference** - Train on rented RunPod GPUs, then serve the result with vLLM behind an OpenAI-compatible endpoint for evals. Runs are spend-capped and always torn down, and the Remote GPUs page manages serve sessions ([training](docs/user/remote-training.md), [inference](docs/user/remote-inference.md))
+- ☁️ **Remote Training & Inference** - Train on rented RunPod GPUs or Tinker hosted LoRA, then serve the result with vLLM behind an OpenAI-compatible endpoint for evals. Runs are spend-capped and always torn down, and the Remote GPUs page manages serve sessions ([training](docs/user/remote-training.md), [inference](docs/user/remote-inference.md))
 - 📦 **Export & Artifacts** - Dedicated Export section for post-hoc GGUF, HuggingFace uploads, and per-model artifact browsing / cleanup
 - 📊 **Real-time Monitoring** - WebSocket updates with live metrics and GPU stats
 - 💾 **Persistent Job Storage** - SQLite database preserves jobs across restarts
@@ -160,7 +160,7 @@ Merlina supports flexible dataset sources and formats.
 - ChatML, Llama 3, Mistral — Manual format selection
 - Custom templates — Define your own format
 
-**Messages Format** (New in v1.3):
+**Messages Format**:
 Merlina automatically detects and converts datasets in the common "messages" format used by many chat datasets. Multi-turn conversations are supported. Toggle this on/off via the UI or the `convert_messages_format` API parameter.
 
 See the **[Dataset Guide](docs/user/dataset-guide.md)** for detailed instructions.
@@ -232,16 +232,17 @@ merlina/
 │   ├── gpu_utils.py              # GPU detection and monitoring
 │   ├── model_card.py             # Model card generation
 │   ├── constants.py              # Shared constants
-│   ├── exceptions.py             # Custom exceptions
+│   ├── remote/                   # Remote training & inference (RunPod, vLLM, S3 artifacts)
+│   ├── hosted/                   # Wishcraft hosted control plane
 │   └── utils.py                  # Utilities
 │
 ├── dataset_handlers/             # Dataset pipeline
-│   ├── base.py                   # Abstract interfaces
-│   ├── loaders.py                # Dataset loaders (HF, local, upload)
+│   ├── base.py                   # Abstract interfaces & pipeline validation
+│   ├── loaders.py                # Dataset loaders (HF, local, upload, S3 store)
 │   ├── formatters.py             # Format strategies (ChatML, Llama3, etc.)
 │   ├── messages_converter.py     # Messages format auto-conversion
-│   ├── factory.py                # Formatter factory
-│   └── validators.py             # Validation logic
+│   ├── deduplication.py          # Dataset deduplication
+│   └── factory.py                # Formatter & loader factory
 │
 ├── frontend/                     # Web interface (no build step)
 │   ├── index.html
@@ -430,12 +431,12 @@ Two images are published to GHCR from `main` and release tags:
 
 ## Documentation
 
-- 📖 **[Quick Start Guide](docs/user/quick-start.md)** — Get started in minutes
+- 🗂️ **[Documentation Index](docs/README.md)** — Full guide index
 - 📚 **[Dataset Guide](docs/user/dataset-guide.md)** — Configure datasets (HuggingFace, local, uploads)
 - 🤖 **[Tokenizer Format Guide](docs/user/tokenizer-format.md)** — Automatic chat formatting (recommended!)
 - ⚙️ **[Configuration Management](docs/user/CONFIG_MANAGEMENT.md)** — Save and reuse training configs
-- 🆕 **[New Features Guide](docs/user/new-features.md)** — What's new in v1.1+
 - 🔌 **[MCP Server Guide](docs/user/mcp.md)** — Drive Merlina from an LLM agent via Model Context Protocol
+- ☁️ **[Running on RunPod](docs/user/runpod.md)** — Deploy Merlina on a RunPod GPU pod
 - ☁️ **[Remote Training](docs/user/remote-training.md)** — Train on rented GPUs with spend caps
 - ☁️ **[Remote Inference](docs/user/remote-inference.md)** — Serve models on rented GPUs for evals
 - 🗄️ **[Models in Object Storage](docs/user/store-models.md)** — `store:` models, Hub mirroring, publishing to the store

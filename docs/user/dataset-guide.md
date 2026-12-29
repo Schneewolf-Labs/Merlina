@@ -106,7 +106,7 @@ Hello!<|eot_id|><|start_header_id|>assistant<|end_header_id|>
 Hi there!<|eot_id|>
 ```
 
-See [TOKENIZER_FORMATTER_GUIDE.md](TOKENIZER_FORMATTER_GUIDE.md) for detailed documentation.
+See [tokenizer-format.md](tokenizer-format.md) for detailed documentation.
 
 ### ChatML (Default)
 Used by many models including Qwen and some fine-tuned models.
@@ -333,11 +333,13 @@ The dataset handling is organized in the `dataset_handlers/` module:
 
 ```
 dataset_handlers/
-├── __init__.py         # Module exports
-├── base.py            # Abstract base classes and DatasetPipeline
-├── loaders.py         # HuggingFace, LocalFile, Upload loaders
-├── formatters.py      # ChatML, Llama3, Mistral, Custom formatters
-└── validators.py      # Dataset validation utilities
+├── __init__.py          # Module exports
+├── base.py              # Abstract base classes, DatasetPipeline & schema validation
+├── loaders.py           # HuggingFace, LocalFile, Upload, and S3 store loaders
+├── formatters.py        # ChatML, Llama3, Mistral, Qwen3, Tokenizer, Custom formatters
+├── messages_converter.py# Automatic chat messages format conversion
+├── deduplication.py     # Dataset deduplication helpers
+└── factory.py           # Loader and formatter factory
 ```
 
 This modular design makes it easy to add new loaders and formatters in the future!

@@ -403,6 +403,7 @@ def delete_gguf_files(models_dir: Path, items, apply: bool = False,
     for it in items:
         model, fname = it.get("model", ""), it.get("file", "")
         if not model or not fname or "/" in model or "\\" in model \
+                or model in (".", "..") \
                 or "/" in fname or "\\" in fname or fname in (".", ".."):
             skipped.append({"model": model, "file": fname, "reason": "invalid name"})
             continue

@@ -14,7 +14,7 @@ from typing import Dict, List, Tuple, Any, Optional
 from pathlib import Path
 import psutil
 
-from .utils import get_num_gpus, calculate_effective_batch_size
+from .utils import calculate_effective_batch_size
 from .constants import (
     MAX_RECOMMENDED_LORA_RANK,
     MIN_EFFECTIVE_BATCH_SIZE,
@@ -1210,10 +1210,6 @@ class PreflightValidator:
         # Check torch/torchvision version mismatch
         try:
             import torchvision
-            tv_torch = torchvision._C_tests if False else None  # just need the import
-            # torchvision encodes expected torch version in its build
-            tv_version = torchvision.__version__.split('+')[0]
-            torch_base = torch.__version__.split('+')[0]
             # Quick sanity check: try calling a torchvision op
             try:
                 torch.ops.torchvision.nms  # noqa: B018
@@ -1229,7 +1225,7 @@ class PreflightValidator:
 
         # Check for flash attention (optional but recommended)
         try:
-            import flash_attn
+            import flash_attn  # noqa: F401
             flash_available = True
         except ImportError:
             flash_available = False
@@ -1243,7 +1239,7 @@ class PreflightValidator:
 
         # Check for xformers (optional)
         try:
-            import xformers
+            import xformers  # noqa: F401
             xformers_available = True
         except ImportError:
             xformers_available = False

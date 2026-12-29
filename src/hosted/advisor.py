@@ -176,9 +176,9 @@ class AdvisorStore:
             evaluations = db.execute('SELECT * FROM advisor_evaluations WHERE account_id=? AND project_id=? ORDER BY created_at DESC LIMIT 30', (account_id, project_id)).fetchall()
         def decoded(row, fields):
             out = dict(row)
-            for field in fields:
-                if out[field] is not None:
-                    out[field] = json.loads(out[field])
+            for col in fields:
+                if out[col] is not None:
+                    out[col] = json.loads(out[col])
             return out
         return {'turns': [decoded(row, ('evidence', 'response')) for row in reversed(turns)],
                 'plans': [decoded(row, ('plan',)) for row in plans],

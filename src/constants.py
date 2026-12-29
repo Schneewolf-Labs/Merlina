@@ -1,31 +1,11 @@
 """
 Constants and configuration values for Merlina training system.
 
-This module centralizes hard-coded values that were previously scattered
-throughout the codebase, making them easier to maintain and configure.
+This module centralizes shared validation thresholds and helper lookups
+used by pre-flight validation.
 """
 
 from typing import Dict, List
-
-
-# =============================================================================
-# VRAM Estimates (in GB with 4-bit quantization)
-# =============================================================================
-
-# Estimated VRAM requirements for different model sizes (with 4-bit quantization)
-# These are conservative estimates to prevent OOM errors
-VRAM_ESTIMATES_4BIT: Dict[str, int] = {
-    "3b": 6,
-    "7b": 10,
-    "8b": 10,
-    "13b": 16,
-    "14b": 18,
-    "34b": 30,
-    "70b": 60,
-}
-
-# Multiplier for full precision vs 4-bit quantization
-FULL_PRECISION_VRAM_MULTIPLIER = 3.5
 
 
 # =============================================================================
@@ -63,48 +43,6 @@ GATED_MODEL_PREFIXES: List[str] = [
 
 
 # =============================================================================
-# Job Queue Configuration
-# =============================================================================
-
-# Default maximum concurrent jobs (set to 1 for single GPU to prevent OOM)
-DEFAULT_MAX_CONCURRENT_JOBS = 1
-
-# Queue worker polling interval (seconds)
-QUEUE_POLL_INTERVAL = 1.0
-
-# Maximum queue size (0 = unlimited)
-MAX_QUEUE_SIZE = 0
-
-
-# =============================================================================
-# Database Configuration
-# =============================================================================
-
-# SQLite connection timeout (seconds)
-DATABASE_TIMEOUT = 30.0
-
-# Busy timeout for SQLite (milliseconds)
-DATABASE_BUSY_TIMEOUT_MS = 30000
-
-
-# =============================================================================
-# Training Defaults
-# =============================================================================
-
-# Default dataset format when not specified
-DEFAULT_FORMAT_TYPE = "tokenizer"
-
-# Default test split size
-DEFAULT_TEST_SIZE = 0.01
-
-# Maximum number of processes for dataset mapping
-MAX_DATASET_MAP_PROCESSES = 4
-
-# Default random seed for reproducibility
-DEFAULT_SEED = 42
-
-
-# =============================================================================
 # Training Parameter Validation Thresholds
 # =============================================================================
 
@@ -128,68 +66,8 @@ FLASH_ATTENTION_MIN_COMPUTE_CAP = 8
 
 
 # =============================================================================
-# WebSocket Configuration
-# =============================================================================
-
-# Timeout for WebSocket message sending (seconds)
-WEBSOCKET_SEND_TIMEOUT = 5.0
-
-
-# =============================================================================
-# File Upload Configuration
-# =============================================================================
-
-# Supported file formats for dataset uploads
-SUPPORTED_UPLOAD_FORMATS: Dict[str, str] = {
-    '.json': 'json',
-    '.jsonl': 'json',
-    '.csv': 'csv',
-    '.parquet': 'parquet',
-    '.pq': 'parquet'
-}
-
-
-# =============================================================================
-# HuggingFace Configuration
-# =============================================================================
-
-# Default repository visibility for uploads
-DEFAULT_HF_PRIVATE = True
-
-
-# =============================================================================
-# Weights & Biases Configuration
-# =============================================================================
-
-# Default W&B project name
-DEFAULT_WANDB_PROJECT = "merlina-training"
-
-
-# =============================================================================
 # Helper Functions
 # =============================================================================
-
-def get_vram_estimate(model_name: str, use_4bit: bool = True) -> int:
-    """
-    Get estimated VRAM requirement for a model.
-
-    Args:
-        model_name: Model name or path (case-insensitive matching)
-        use_4bit: Whether 4-bit quantization is enabled
-
-    Returns:
-        Estimated VRAM in GB, or None if cannot be determined
-    """
-    model_lower = model_name.lower()
-
-    for size_key, vram in VRAM_ESTIMATES_4BIT.items():
-        if size_key in model_lower:
-            if use_4bit:
-                return vram
-            return int(vram * FULL_PRECISION_VRAM_MULTIPLIER)
-
-    return None
-
 
 def get_disk_space_estimate(model_name: str) -> int:
     """

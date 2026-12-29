@@ -1,144 +1,47 @@
 # GitHub Actions Workflows
 
-This directory contains CI/CD workflows for automated testing and quality checks.
+This directory contains the CI/CD workflows for Merlina.
 
 ## Workflows
 
 ### 1. Tests (`tests.yml`)
-
-**Triggers**: Push to main/master/develop, Pull Requests
-
-**What it does**:
-- Runs on Python 3.10 and 3.11 (matrix testing)
-- Installs all dependencies
-- Runs comprehensive API test suite
-- Generates coverage reports
-- Uploads coverage to Codecov
-- Runs code quality checks (ruff, black, mypy)
-
-**Jobs**:
-- `test`: Runs all tests with coverage
-- `lint`: Code quality checks
-- `test-summary`: Posts summary to GitHub
-
-**Duration**: ~3-5 minutes
+- **Triggers**: Push and pull requests targeting `main`, `master`, or `develop`
+- **Matrix**: Python 3.11 and 3.12
+- **What it does**: Runs the pytest suite (without requiring a GPU or PyTorch), generates coverage reports (uploaded to Codecov on Python 3.12), and runs lint checks.
 
 ### 2. Quick Tests (`quick-test.yml`)
+- **Triggers**: Push to any branch
+- **Runtime**: Python 3.12 (5-minute timeout)
+- **What it does**: Fast fail-fast run of `tests/test_api_comprehensive.py` on every push.
 
-**Triggers**: Push to any branch
+### 3. Frontend Tests (`frontend-tests.yml`)
+- **Triggers**: Push and pull requests touching `frontend/`, `tests/frontend/`, or the workflow file
+- **Runtime**: Node.js 22 (and Python 3.12 for parity checks)
+- **What it does**: Runs `node --test tests/frontend/test_*.mjs` unit tests and frontend checks.
 
-**What it does**:
-- Fast feedback on every commit
-- Runs only comprehensive API tests
-- Times out after 5 minutes
-- Comments on PR if tests fail
+### 4. Wishcraft Pilot Checks (`wishcraft.yml`)
+- **Triggers**: Pull requests and pushes to `main` or `feat/m3-*`
+- **Matrix**: Python 3.11 and 3.12 + Node.js 22 / Playwright Chromium
+- **What it does**: Runs storage, remote lifecycle, hosted identity/billing/advisor contract tests, plus hosted studio frontend tests.
 
-**Duration**: ~2-3 minutes
+### 5. Docker Image (`docker.yml`)
+- **Triggers**: Push to `main`, `v*` tags, PRs touching Docker/worker files, or manual dispatch
+- **What it does**: Builds `ghcr.io/schneewolf-labs/merlina` (`Dockerfile`) and `ghcr.io/schneewolf-labs/merlina-serve` (`Dockerfile.serve`). Pushes to GHCR on `main` (`latest`) and `v*` tags (`X.Y.Z` + `latest`); PRs run build-only checks.
 
-## Status Badges
-
-Add these badges to your README:
-
-```markdown
-[![Tests](https://github.com/Schneewolf-Labs/Merlina/actions/workflows/tests.yml/badge.svg)](https://github.com/Schneewolf-Labs/Merlina/actions/workflows/tests.yml)
-[![Quick Tests](https://github.com/Schneewolf-Labs/Merlina/actions/workflows/quick-test.yml/badge.svg)](https://github.com/Schneewolf-Labs/Merlina/actions/workflows/quick-test.yml)
-[![codecov](https://codecov.io/gh/Schneewolf-Labs/Merlina/branch/main/graph/badge.svg)](https://codecov.io/gh/Schneewolf-Labs/Merlina)
-```
-
-## Configuration
-
-### Required Secrets
-
-None required for basic testing. Optional:
-
-- `CODECOV_TOKEN`: For private repo coverage reports
-- `HF_TOKEN`: For testing with gated models
-
-### Permissions
-
-Default permissions are sufficient. The workflows need:
-- Read access to repository
-- Write access to checks (automatic)
+### 6. Publish to PyPI (`publish.yml`)
+- **Triggers**: Published GitHub releases (or manual dispatch for dry-run build + smoke test)
+- **Runtime**: Python 3.12
+- **What it does**: Builds sdist/wheel, smoke-tests the wheel in a clean venv (`merlina --version` and graceful CPU-only `merlina serve` error), and publishes to PyPI via OIDC trusted publishing.
 
 ## Running Locally
 
-To run the same tests locally:
-
 ```bash
-# Run all tests
-pytest tests/test_api_comprehensive.py -v
+# Full Python test suite (no GPU required)
+pytest -q
 
-# Run with coverage
-pytest --cov=src --cov=merlina --cov-report=html
+# Fast API check (matches quick-test.yml)
+pytest tests/test_api_comprehensive.py --timeout=30 -v --tb=short -x
 
-# Quick test (matches quick-test.yml)
-pytest tests/test_api_comprehensive.py -v --tb=short -x
+# Frontend unit tests (Node 20+)
+node --test tests/frontend/test_*.mjs
 ```
-
-## Customization
-
-### Change Python Versions
-
-Edit `tests.yml`:
-
-```yaml
-strategy:
-  matrix:
-    python-version: ['3.10', '3.11', '3.12']
-```
-
-### Add More Tests
-
-Edit the test step:
-
-```yaml
-- name: Run all tests
-  run: |
-    pytest tests/ -v
-```
-
-### Disable Lint Checks
-
-Remove or comment out the `lint` job in `tests.yml`.
-
-## Troubleshooting
-
-### Tests Fail Locally but Pass in CI
-
-- Check Python version: `python --version`
-- Clear pytest cache: `pytest --cache-clear`
-- Install exact dependencies: `pip install -r requirements.txt -r tests/requirements-test.txt`
-
-### Slow Tests
-
-- Use `quick-test.yml` for fast feedback
-- Run specific tests: `pytest tests/test_api_comprehensive.py::TestTrainingEndpoints`
-- Enable parallel testing: `pytest -n auto`
-
-### Coverage Not Uploading
-
-- Check Codecov token (for private repos)
-- Verify coverage.xml is generated
-- Check Codecov action logs
-
-## Best Practices
-
-1. **Keep tests fast**: Use mocking to avoid slow operations
-2. **Fail fast**: Use `-x` flag to stop on first failure
-3. **Matrix testing**: Test multiple Python versions
-4. **Branch protection**: Require tests to pass before merge
-5. **Coverage goals**: Maintain >80% coverage
-
-## Maintenance
-
-These workflows are automatically maintained and updated with the test suite. No manual updates needed unless:
-
-- Adding new Python versions
-- Changing test structure
-- Adding new dependencies
-- Modifying coverage requirements
-
----
-
-**Last Updated**: 2025-11-16
-**Maintained by**: Merlina Development Team

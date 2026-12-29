@@ -21,7 +21,7 @@ import tempfile
 from dataclasses import dataclass
 from typing import Optional
 
-from .internal_store import InternalStore, InternalStoreError, Manifest
+from .internal_store import InternalStore, InternalStoreError
 
 logger = logging.getLogger(__name__)
 

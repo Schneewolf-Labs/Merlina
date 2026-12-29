@@ -231,7 +231,7 @@ def fix_vlm_state_dict_on_disk(
     Returns:
         True if any fixes were applied, False if the model was already correct.
     """
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import load_file
 
     if not is_vlm:
         return False

@@ -13,7 +13,7 @@ Deduplication strategies:
 
 import hashlib
 import logging
-from typing import Optional, Literal
+from typing import Literal
 from datasets import Dataset
 
 logger = logging.getLogger(__name__)
