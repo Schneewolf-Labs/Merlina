@@ -2638,7 +2638,7 @@ async def upload_job(job_id: str, request: UploadJobRequest):
         )
 
     def _on_error(exc):
-        logger.error(f"Re-upload failed for job {job_id}: {exc}", exc_info=True)
+        logger.error(f"Re-upload failed for job {job_id}: {exc}", exc_info=exc)
         # Training itself succeeded — keep the job completed, surface the
         # upload failure separately so the user can retry.
         job_manager.update_job(job_id, status="completed", upload_error=str(exc))
@@ -3985,9 +3985,8 @@ def _diffusion_generate_locked(req: DiffusionGenerateRequest):
     import sys
     import hashlib
 
-    lora_dir = Path("./models") / req.lora_name
-    if not lora_dir.exists():
-        raise HTTPException(status_code=404, detail=f"LoRA not found: {req.lora_name}")
+    lora_dir = _resolve_model_dir(req.lora_name)
+    rel_lora_name = lora_dir.relative_to(_resolve_models_dir().resolve()).as_posix()
 
     # Each request gets its own output dir under the LoRA so users can
     # browse history later via /model-files/<name>/playground/<id>/.
@@ -4022,7 +4021,7 @@ def _diffusion_generate_locked(req: DiffusionGenerateRequest):
             detail=f"diffusion subprocess failed (exit {res.returncode}). Last stderr:\n{res.stderr[-500:]}",
         )
 
-    image_url = f"/model-files/{req.lora_name}/playground/{req_id}/sample_00.png"
+    image_url = f"/model-files/{rel_lora_name}/playground/{req_id}/sample_00.png"
     return {
         "status": "success",
         "image_url": image_url,
@@ -4279,7 +4278,16 @@ async def get_job_samples(job_id: str):
     if not output_name:
         return {"samples": [], "steps": [], "reason": "no output_name in job config"}
 
-    samples_dir = Path("./models") / output_name / "samples"
+    models_dir = _resolve_models_dir().resolve()
+    model_dir = (models_dir / output_name).resolve()
+    try:
+        rel_output_name = model_dir.relative_to(models_dir).as_posix()
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid output_name: {output_name}")
+    if model_dir == models_dir:
+        raise HTTPException(status_code=400, detail=f"Invalid output_name: {output_name}")
+
+    samples_dir = model_dir / "samples"
     if not samples_dir.exists():
         return {"samples": [], "steps": [],
                 "reason": "no samples generated yet (job may still be running or wasn't a diffusion run)"}
@@ -4293,12 +4301,18 @@ async def get_job_samples(job_id: str):
             data = json.loads(manifest.read_text())
         except Exception:
             return None
+        batch_root = batch_dir.resolve()
         items = []
         for prompt, fname in zip(data.get("prompts", []), data.get("files", [])):
-            if (batch_dir / fname).exists():
+            candidate = (batch_root / fname).resolve()
+            try:
+                rel_fname = candidate.relative_to(batch_root).as_posix()
+            except ValueError:
+                continue
+            if candidate.is_file():
                 items.append({
                     "prompt": prompt,
-                    "url": f"/model-files/{output_name}/samples/{url_subpath}{fname}".replace("//", "/"),
+                    "url": f"/model-files/{rel_output_name}/samples/{url_subpath}{rel_fname}".replace("//", "/"),
                 })
         return {
             "samples":     items,
@@ -5592,6 +5606,8 @@ def _resolve_model_dir(name: str) -> Path:
         candidate.relative_to(models_dir)
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid model name: {name}")
+    if candidate == models_dir:
+        raise HTTPException(status_code=400, detail=f"Invalid model name: {name}")
     if not candidate.is_dir():
         raise HTTPException(status_code=404, detail=f"Model '{name}' not found")
     return candidate
@@ -5841,7 +5857,7 @@ async def upload_existing_model(name: str, request: ModelUploadRequest):
         )
 
     def _on_error(exc):
-        logger.error(f"Post-hoc upload failed for {name}: {exc}", exc_info=True)
+        logger.error(f"Post-hoc upload failed for {name}: {exc}", exc_info=exc)
         job_manager.update_job(job_id, status="failed", upload_error=str(exc))
 
     position = _dispatch_merge_gated(
@@ -5932,7 +5948,7 @@ async def publish_model_to_store(name: str, request: ModelStorePublishRequest):
                 merge_artifact.release()
 
     def _on_error(exc):
-        logger.error(f"Store publish failed for {name}: {exc}", exc_info=True)
+        logger.error(f"Store publish failed for {name}: {exc}", exc_info=exc)
         job_manager.update_job(job_id, status="failed", error=str(exc))
 
     position = _dispatch_merge_gated(job_id, cfg, needs_merge=needs_merge, merge=_merge,
@@ -6008,7 +6024,7 @@ async def export_gguf_for_existing_model(name: str, request: ModelGgufExportRequ
         job_manager.update_job(job_id, status="completed", progress=1.0)
 
     def _on_error(exc):
-        logger.error(f"Post-hoc GGUF export failed for {name}: {exc}", exc_info=True)
+        logger.error(f"Post-hoc GGUF export failed for {name}: {exc}", exc_info=exc)
         job_manager.update_job(job_id, status="failed", gguf_error=str(exc))
 
     position = _dispatch_merge_gated(

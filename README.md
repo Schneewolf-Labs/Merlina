@@ -47,16 +47,17 @@ advisor calls are disabled by default, and the public service at
 ## Features
 
 - 🎨 **Beautiful Web Interface** - Cute wizard-themed UI with animations
-- 🧪 **7 Training Modes** - ORPO, DPO, SimPO, CPO, IPO, KTO, and SFT
+- 🧪 **7 Text Modes + VLM & Diffusion** - ORPO, DPO, SimPO, CPO, IPO, KTO, SFT, vision-language models (Artemis), and image LoRAs (Atelier)
+- ⚡ **LoRA, QLoRA & Multi-GPU FSDP** - 4-bit QLoRA on consumer GPUs, full-parameter FSDP across multi-GPU nodes, `freeze_modules`, weight overlays, and Qwen4 PLE CPU offload
 - 💬 **Messages Format Support** - Automatic detection and conversion of common chat dataset formats
 - 📚 **Flexible Datasets** - HuggingFace, your own object store (`swl://`), upload files (JSON/CSV/Parquet), or local paths
 - 🗄️ **Self-hosted Storage** - MinIO/R2 tiers for datasets, base models (`store:<name>`), run artifacts and published models, with Hub mirroring on first use
 - 📝 **Multiple Formats** - ChatML, Llama 3, Mistral, custom templates, or **automatic tokenizer-based formatting**
 - 🤖 **Tokenizer Format** - Automatically uses the model's native chat template
-- 🗜️ **4-bit Quantization** - Train large models on consumer GPUs
 - 🪄 **GGUF Export** - Quantize any trained model to GGUF via llama.cpp (Q4_K_M, Q5_K_M, Q8_0, F16, and more)
+- 🔀 **Model Merging** - Kessel-powered merges (SLERP, TIES, DARE, linear, and block-FP8/FP4 LoRA merges)
 - 🔮 **llama-server Inference** - Swap between transformers (base + LoRA) and a llama-server GGUF backend from the UI
-- ☁️ **Remote Training & Inference** - Train on rented RunPod GPUs, then serve the result with vLLM behind an OpenAI-compatible endpoint for evals. Runs are spend-capped and always torn down, and the Remote GPUs page manages serve sessions ([training](docs/user/remote-training.md), [inference](docs/user/remote-inference.md))
+- ☁️ **Remote Training & Inference** - Train on rented RunPod GPUs or Tinker hosted LoRA, then serve the result with vLLM behind an OpenAI-compatible endpoint for evals. Runs are spend-capped and always torn down, and the Remote GPUs page manages serve sessions ([training](docs/user/remote-training.md), [inference](docs/user/remote-inference.md))
 - 📦 **Export & Artifacts** - Dedicated Export section for post-hoc GGUF, HuggingFace uploads, and per-model artifact browsing / cleanup
 - 📊 **Real-time Monitoring** - WebSocket updates with live metrics and GPU stats
 - 💾 **Persistent Job Storage** - SQLite database preserves jobs across restarts

@@ -1,6 +1,6 @@
 # Merlina API Documentation
 
-**Version:** 1.1.0
+**Version:** 3.2.9 (Wishcraft)
 **Base URL:** `http://localhost:8000` (configurable via `.env`)
 
 ## Table of Contents
@@ -27,15 +27,16 @@
 
 ## Overview
 
-The Merlina API provides a comprehensive interface for training language models using ORPO (Odds Ratio Preference Optimization) with LoRA adapters. The API supports:
+The Merlina API provides a comprehensive interface for fine-tuning language models (ORPO, DPO, SimPO, CPO, IPO, KTO, and SFT), vision-language models (Artemis), and diffusion image LoRAs (Atelier) with LoRA/QLoRA or multi-GPU FSDP full fine-tuning. The API supports:
 
-- **Training Job Management:** Create, monitor, and control training jobs
-- **Job Queue:** Priority-based job queue with configurable concurrency
-- **Real-time Updates:** WebSocket connections for live training progress
-- **Dataset Management:** Load from HuggingFace, local files, or upload custom datasets
-- **GPU Management:** Monitor and select GPUs for training
-- **Configuration Management:** Save and reuse training configurations
-- **Persistent Storage:** All jobs persisted in SQLite database
+- **Training Job Management:** Create, monitor, stop, retry, and inspect training jobs
+- **Job Queue:** Priority-based local and remote job queues with configurable concurrency
+- **Real-time Updates:** WebSocket connections for live training, export, and chat streaming
+- **Dataset Management:** Load from HuggingFace, S3/MinIO/R2 (`swl://`), local files, or uploads
+- **GPU & Remote Execution:** Local GPU monitoring plus spend-capped RunPod and Tinker runs, and remote vLLM serving
+- **Export, Merge & Inference:** Post-hoc GGUF export, Kessel model merging, Hub/store publishing, and local transformers/`llama-server` inference
+- **Configuration Management:** Save, share (including config PNG/QR), and reuse training configurations
+- **Persistent Storage:** All jobs and metrics persisted in SQLite (`./data/jobs.db`)
 
 ### Interactive API Documentation
 
@@ -138,12 +139,14 @@ Returns basic API information and available endpoints.
 ```json
 {
   "name": "Merlina",
-  "version": "1.0.0",
+  "version": "3.2.9",
   "description": "Magical Model Training Backend",
   "endpoints": {
     "POST /train": "Start a new training job",
     "GET /status/{job_id}": "Get job status",
     "GET /jobs": "List all jobs",
+    "GET /version": "Get version information",
+    "GET /health": "Health check for monitoring",
     "GET /docs": "Interactive API documentation (Swagger UI)",
     "GET /redoc": "API documentation (ReDoc)",
     "GET /openapi.json": "OpenAPI specification"
@@ -2009,7 +2012,7 @@ response = requests.post(f"{BASE_URL}/train", json=config)
 
 ## Rate Limits & Quotas
 
-**Current Version:** No rate limits implemented (v1.1.0)
+**Current Version:** No rate limits implemented on the self-hosted server (the Wishcraft hosted app enforces per-account quotas and budget reservations).
 
 For production deployments, consider implementing:
 - Request rate limiting

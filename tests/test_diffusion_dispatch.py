@@ -459,3 +459,74 @@ class TestJsonlPreviewEndpoints:
                 rows = [json.loads(line) for line in f if line.strip()]
             assert rows[0].get("caption") == "rewritten"
             assert "prompt" not in rows[0]
+
+
+class TestModelPathSafety:
+    """Path traversal guards for model-scoped endpoints."""
+
+    def test_resolve_model_dir_rejects_root_and_traversal(self, tmp_path, monkeypatch):
+        from fastapi import HTTPException
+        import merlina
+
+        models_dir = tmp_path / "models"
+        models_dir.mkdir()
+        (models_dir / "valid-lora").mkdir()
+        monkeypatch.setattr(merlina.settings, "models_dir", models_dir)
+
+        assert merlina._resolve_model_dir("valid-lora") == (models_dir / "valid-lora").resolve()
+
+        for bad in (".", "", "..", "../outside", "/tmp"):
+            with pytest.raises(HTTPException) as exc:
+                merlina._resolve_model_dir(bad)
+            assert exc.value.status_code == 400, f"expected 400 for {bad!r}, got {exc.value.status_code}"
+
+    def test_diffusion_generate_rejects_traversal(self, tmp_path, monkeypatch):
+        from fastapi.testclient import TestClient
+        import merlina
+
+        models_dir = tmp_path / "models"
+        models_dir.mkdir()
+        monkeypatch.setattr(merlina.settings, "models_dir", models_dir)
+
+        client = TestClient(merlina.app)
+        for bad in ("../escape", ".", "/tmp"):
+            r = client.post("/diffusion/generate", json={
+                "lora_name": bad,
+                "base_model": "org/base",
+                "prompt": "test prompt",
+            })
+            assert r.status_code == 400, f"{bad!r}: {r.status_code} {r.text}"
+
+    def test_job_samples_rejects_traversal_and_unsafe_manifest_files(self, tmp_path, monkeypatch):
+        import json
+        from types import SimpleNamespace
+        from fastapi.testclient import TestClient
+        import merlina
+
+        models_dir = tmp_path / "models"
+        models_dir.mkdir()
+        monkeypatch.setattr(merlina.settings, "models_dir", models_dir)
+
+        client = TestClient(merlina.app)
+
+        for bad_output in ("../escape", "."):
+            fake_job = SimpleNamespace(config={"output_name": bad_output})
+            monkeypatch.setattr(merlina.job_manager, "get_job", lambda _id, j=fake_job: j)
+            r = client.get("/jobs/job-bad/samples")
+            assert r.status_code == 400, f"{bad_output!r}: {r.status_code} {r.text}"
+
+        # Valid output_name with a manifest referencing an escaping filename
+        samples_dir = models_dir / "good-run" / "samples"
+        samples_dir.mkdir(parents=True)
+        (samples_dir / "ok.png").write_bytes(b"png")
+        (models_dir / "good-run" / "secret.png").write_bytes(b"secret")
+        (samples_dir / "samples.json").write_text(json.dumps({
+            "prompts": ["safe", "escape"],
+            "files": ["ok.png", "../secret.png"],
+        }))
+        fake_ok = SimpleNamespace(config={"output_name": "good-run"})
+        monkeypatch.setattr(merlina.job_manager, "get_job", lambda _id: fake_ok)
+        r = client.get("/jobs/job-ok/samples")
+        assert r.status_code == 200, r.text
+        urls = [s["url"] for s in r.json()["samples"]]
+        assert urls == ["/model-files/good-run/samples/ok.png"]

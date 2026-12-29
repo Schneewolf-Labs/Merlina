@@ -119,7 +119,7 @@ def update_version_file(new_version: Tuple[int, int, int], release_name: str = N
 
     if dry_run:
         print_info("DRY RUN: Would update version.py")
-        print(f"  New content preview:")
+        print("  New content preview:")
         for line in content.split('\n')[:20]:
             if '__version__' in line or 'RELEASE_' in line:
                 print(f"    {Colors.GREEN}{line}{Colors.END}")

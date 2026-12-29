@@ -600,7 +600,7 @@ class TestRemoteFullFTAndFSDP:
 def test_patch_transformers_moe_device_strategies_handles_torch28_props(monkeypatch):
     """MoE CUDA/ROCm strategy must not crash when CudaDeviceProperties lacks memory_clock_rate."""
     import sys
-    import torch
+    import src.utils as utils_mod
     from src.utils import patch_transformers_moe_device_strategies
 
     fake_moe = types.ModuleType("transformers.integrations.moe")
@@ -623,13 +623,13 @@ def test_patch_transformers_moe_device_strategies_handles_torch28_props(monkeypa
     assert patch_transformers_moe_device_strategies() is True
 
     fake_props = types.SimpleNamespace(name="H200", total_memory=140 * 1024**3)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: fake_props)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (9, 0))
-    bw, native = fake_moe._DEVICE_STRATEGIES["cuda"](torch.device("cuda:0"))
+    monkeypatch.setattr(utils_mod.torch.cuda, "get_device_properties", lambda _dev: fake_props)
+    monkeypatch.setattr(utils_mod.torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+    bw, native = fake_moe._DEVICE_STRATEGIES["cuda"](utils_mod.torch.device("cuda:0"))
     assert bw == 0.0
     assert native is True
 
-    rbw, rnative = fake_moe._DEVICE_STRATEGIES["rocm"](torch.device("cuda:0"))
+    rbw, rnative = fake_moe._DEVICE_STRATEGIES["rocm"](utils_mod.torch.device("cuda:0"))
     assert rbw == 0.0
     assert rnative is False
 

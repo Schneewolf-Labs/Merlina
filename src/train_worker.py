@@ -269,8 +269,8 @@ def _offload_frozen_cpu_embeddings_for_fsdp(
 
     targets.sort(key=lambda item: item[0])
 
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", world_size))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(world_size)))
     if world_size > 1 and local_world_size != world_size:
         logger.warning(
             "Skipping shared-file CPU embedding offload on multi-node FSDP "
@@ -610,7 +610,6 @@ class FileProgressCallback(TrainerCallback):
                     update_data["loss"] = float(loss)
                 self.job_manager.update_job(self.job_id, **update_data)
 
-        global _stop_requested
         if _stop_requested:
             logger.info(f"Stop requested for job {self.job_id} — stopping training")
             trainer.request_stop()
@@ -738,8 +737,8 @@ def run_worker(args):
     signal.signal(signal.SIGTERM, _sigterm_handler)
 
     # Determine rank early (set by accelerate launch)
-    local_rank = int(os.environ.get("LOCAL_RANK", 0))
-    global_rank = int(os.environ.get("RANK", 0))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    global_rank = int(os.environ.get("RANK", "0"))
     is_main = global_rank == 0
 
     if is_main:
@@ -1203,7 +1202,7 @@ def run_worker(args):
         if config.eval_steps:
             if config.eval_steps < 1:
                 import math
-                num_gpus = int(os.environ.get("WORLD_SIZE", 1))
+                num_gpus = int(os.environ.get("WORLD_SIZE", "1"))
                 effective_batch = config.batch_size * config.gradient_accumulation_steps * num_gpus
                 steps_per_epoch = math.ceil(len(train_dataset) / effective_batch)
                 total_steps = steps_per_epoch * config.num_epochs
