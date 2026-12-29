@@ -23,7 +23,7 @@ RUN python3 -m pip install --no-cache-dir "pydantic-settings>=2.0.0" "s3fs>=2023
 WORKDIR /app
 
 COPY version.py config.py ./
-COPY src/__init__.py src/constants.py src/exceptions.py src/job_manager.py \
+COPY src/__init__.py src/constants.py src/job_manager.py \
      src/websocket_manager.py src/model_refs.py src/config_manager.py src/
 COPY src/remote/__init__.py src/remote/spec.py src/remote/worker_client.py \
      src/remote/worker_entry.py src/remote/serve_worker.py src/remote/artifacts.py \

@@ -67,6 +67,11 @@ def test_serve_worker_import_surface_is_copied():
     assert not missing, f"Dockerfile.serve does not COPY modules the serve worker imports: {missing}"
 
 
+def test_serve_dockerfile_copied_files_exist():
+    missing = sorted(f for f in _copied_files() if not (ROOT / f).exists())
+    assert not missing, f"Dockerfile.serve COPY references non-existent files: {missing}"
+
+
 def test_serve_worker_never_imports_the_training_stack():
     assert _probe()["heavy"] == []
 
