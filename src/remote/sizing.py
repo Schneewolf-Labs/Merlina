@@ -450,12 +450,13 @@ def pick_instance(
             cloud_type=cloud_type,
             vram_required_gb=vram_required_gb,
             disk_required_gb=disk_required_gb,
-            est_cost_per_hr=price * count if price else None,
+            est_cost_per_hr=price * count if price is not None else None,
             parallelism="single_gpu" if count == 1 else multi_gpu_parallelism,
             rationale=rationale,
         )
 
     best: Optional[SizingDecision] = None
+    best_vram: Optional[float] = None
     for offer in offers:
         if not offer.available:
             continue
@@ -467,7 +468,7 @@ def pick_instance(
                 continue
             if usable(offer, count) < vram_required_gb:
                 continue
-            cost = price * count if price else None
+            cost = price * count if price is not None else None
             if max_cost_per_hr is not None and cost is not None and cost > max_cost_per_hr:
                 break  # more GPUs only cost more
             candidate = SizingDecision(
@@ -480,8 +481,10 @@ def pick_instance(
                 parallelism="single_gpu" if count == 1 else multi_gpu_parallelism,
                 rationale=list(rationale),
             )
-            if _is_better(candidate, best):
+            candidate_vram = offer.vram_gb * count
+            if _is_better(candidate, best, candidate_vram=candidate_vram, best_vram=best_vram):
                 best = candidate
+                best_vram = candidate_vram
             break  # smallest feasible count for this type found
 
     if best is None:
@@ -493,12 +496,18 @@ def pick_instance(
 
     best.rationale.append(
         f"Picked {best.gpu_count}× {best.gpu_type_id} ({best.parallelism}), "
-        + (f"~${best.est_cost_per_hr:.2f}/hr." if best.est_cost_per_hr else "price unknown.")
+        + (f"~${best.est_cost_per_hr:.2f}/hr." if best.est_cost_per_hr is not None else "price unknown.")
     )
     return best
 
 
-def _is_better(candidate: SizingDecision, best: Optional[SizingDecision]) -> bool:
+def _is_better(
+    candidate: SizingDecision,
+    best: Optional[SizingDecision],
+    *,
+    candidate_vram: Optional[float] = None,
+    best_vram: Optional[float] = None,
+) -> bool:
     if best is None:
         return True
     c_cost = candidate.est_cost_per_hr
@@ -507,4 +516,8 @@ def _is_better(candidate: SizingDecision, best: Optional[SizingDecision]) -> boo
         return c_cost < b_cost
     if (c_cost is None) != (b_cost is None):
         return c_cost is not None  # prefer known prices
-    return candidate.gpu_count < best.gpu_count
+    if candidate.gpu_count != best.gpu_count:
+        return candidate.gpu_count < best.gpu_count
+    if candidate_vram is not None and best_vram is not None and candidate_vram != best_vram:
+        return candidate_vram < best_vram
+    return False

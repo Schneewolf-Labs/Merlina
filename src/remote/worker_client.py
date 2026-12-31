@@ -32,8 +32,10 @@ WORKER_PORT = 8000
 # API-key proxy (vLLM itself only listens on the instance's loopback).
 SERVE_PORT = 8001
 TOKEN_HEADER = "X-Merlina-Worker-Token"
+BOOTSTRAP_TOKEN_HEADER = "X-Merlina-Bootstrap-Token"
 
 # Worker top-level states
+STATE_STANDBY = "standby"
 STATE_STARTING = "starting"
 STATE_RUNNING = "running"
 STATE_PUSHING = "pushing_artifacts"

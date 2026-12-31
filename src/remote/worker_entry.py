@@ -29,10 +29,13 @@ the stage functions on the instance.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import logging
 import os
+import re
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,10 +46,12 @@ from urllib.parse import parse_qs, urlparse
 from src.job_manager import JobManager
 from src.remote.artifacts import store_from_description
 from src.remote.worker_client import (
+    BOOTSTRAP_TOKEN_HEADER,
     STATE_DONE,
     STATE_FAILED,
     STATE_PUSHING,
     STATE_RUNNING,
+    STATE_STANDBY,
     STATE_STARTING,
     TOKEN_HEADER,
     WORKER_PORT,
@@ -56,7 +61,19 @@ logger = logging.getLogger(__name__)
 
 JOB_ENV_VAR = "MERLINA_REMOTE_JOB_B64"
 TOKEN_ENV_VAR = "MERLINA_WORKER_TOKEN"
+MODE_ENV_VAR = "MERLINA_WORKER_MODE"
+BOOTSTRAP_TOKEN_ENV_VAR = "MERLINA_WORKER_BOOTSTRAP_TOKEN"
 DEFAULT_DB_PATH = "./data/worker_jobs.db"
+# Env vars the orchestrator may forward via POST /start in standby mode
+# (excluding CUDA_VISIBLE_DEVICES / PORT which the local service manager owns).
+_STANDBY_SKIP_ENV = frozenset({
+    "CUDA_VISIBLE_DEVICES",
+    "PORT",
+    JOB_ENV_VAR,
+    TOKEN_ENV_VAR,
+    MODE_ENV_VAR,
+    BOOTSTRAP_TOKEN_ENV_VAR,
+})
 
 # Once training is done, this instance holds the only copy of the weights, so
 # a failed push is retried: a few quick attempts for blips, then every
@@ -512,27 +529,21 @@ STAGE_RUNNERS = {
 }
 
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO,
-                        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-
-    payload = decode_job_payload()
-    token = os.environ.get(TOKEN_ENV_VAR, "")
-    if not token:
-        raise RuntimeError(f"{TOKEN_ENV_VAR} is not set — refusing to serve "
-                           "an unauthenticated status endpoint.")
-
+def _execute_stage(
+    payload: Dict[str, Any],
+    job_manager: JobManager,
+    state: WorkerState,
+    *,
+    stage_runners: Optional[Dict[str, Callable]] = None,
+) -> None:
+    """Execute one remote worker stage, recording terminal state or error."""
+    runners = stage_runners or STAGE_RUNNERS
     job_id = payload["job_id"]
     stage = payload["stage"]
-    runner = STAGE_RUNNERS.get(stage)
+    runner = runners.get(stage)
     if runner is None:
-        raise RuntimeError(f"Unknown stage {stage!r}")
-
-    db_path = os.environ.get("MERLINA_WORKER_DB", DEFAULT_DB_PATH)
-    job_manager = JobManager(db_path=db_path)
-    state = WorkerState(job_id, stage)
-    start_status_server(state, job_manager, token)
-
+        state.fail(f"Unknown stage {stage!r}")
+        return
     logger.info("Remote worker starting stage %r for job %s", stage, job_id)
     try:
         if payload.get("model_store"):
@@ -545,6 +556,273 @@ def main() -> None:
     except Exception as e:
         logger.error("Stage %r failed: %s", stage, e, exc_info=True)
         state.fail(str(e))
+
+
+def _safe_job_db_path(job_id: str, db_dir: Optional[Path] = None) -> str:
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(job_id))[:80] or "job"
+    base = db_dir or Path("./data/worker_runs")
+    base.mkdir(parents=True, exist_ok=True)
+    return str(base / f"remote_{safe_id}.db")
+
+
+class StandbyController:
+    """Single-use standby controller for Witchgrid ``local_services`` workers.
+
+    Starts idle in ``STATE_STANDBY`` with an unauthenticated ``GET /health``
+    probe (required by Witchgrid's service readiness checker), accepts a
+    single ``POST /start`` carrying ``{"payload": ..., "token": ..., "env": ...}``
+    (optionally gated by ``X-Merlina-Bootstrap-Token``), and then exposes
+    ``GET /status`` and ``POST /stop`` behind ``X-Merlina-Worker-Token``.
+    """
+
+    def __init__(
+        self,
+        *,
+        bootstrap_token: Optional[str] = None,
+        db_dir: Optional[Path] = None,
+        stage_runners: Optional[Dict[str, Callable]] = None,
+    ):
+        self._lock = threading.Lock()
+        self.bootstrap_token = bootstrap_token or ""
+        self.db_dir = db_dir
+        self.stage_runners = stage_runners or STAGE_RUNNERS
+        self.state = WorkerState("", "")
+        self.state.set_state(STATE_STANDBY)
+        self.token: Optional[str] = None
+        self.job_manager: Optional[JobManager] = None
+        self.claimed: bool = False
+        self.worker_thread: Optional[threading.Thread] = None
+
+    def is_authorized(self, header_token: Optional[str]) -> bool:
+        with self._lock:
+            return bool(self.claimed and self.token and header_token == self.token)
+
+    def check_bootstrap_auth(self, header_token: Optional[str]) -> bool:
+        if not self.bootstrap_token:
+            return True
+        return header_token == self.bootstrap_token
+
+    def claim_and_start(
+        self,
+        payload: Dict[str, Any],
+        token: str,
+        env_overrides: Optional[Dict[str, Any]] = None,
+    ) -> tuple[int, Dict[str, Any]]:
+        if not isinstance(payload, dict):
+            return 400, {"error": "payload must be a JSON object"}
+        job_id = payload.get("job_id")
+        stage = payload.get("stage")
+        if not isinstance(job_id, str) or not job_id.strip():
+            return 400, {"error": "payload.job_id is required"}
+        if not isinstance(stage, str) or stage not in self.stage_runners:
+            return 400, {"error": f"unknown stage {stage!r}"}
+        if not isinstance(token, str) or not token.strip():
+            return 400, {"error": "token is required"}
+
+        with self._lock:
+            if self.claimed:
+                return 409, {"error": "worker already claimed"}
+            self.claimed = True
+            self.token = token
+            self.state.job_id = job_id
+            self.state.stage = stage
+            self.state.set_state(STATE_STARTING)
+            if isinstance(env_overrides, dict):
+                for key, val in env_overrides.items():
+                    if not isinstance(key, str) or key in _STANDBY_SKIP_ENV or val is None:
+                        continue
+                    os.environ[key] = str(val)
+            db_path = os.environ.get("MERLINA_WORKER_DB") or _safe_job_db_path(job_id, self.db_dir)
+            self.job_manager = JobManager(db_path=db_path)
+            jm = self.job_manager
+            thread = threading.Thread(
+                target=_execute_stage,
+                args=(payload, jm, self.state),
+                kwargs={"stage_runners": self.stage_runners},
+                name=f"merlina-standby-{job_id}",
+                daemon=True,
+            )
+            self.worker_thread = thread
+            thread.start()
+
+        return 200, {"ok": True, "job_id": job_id, "stage": stage}
+
+    def request_stop(self) -> None:
+        with self._lock:
+            jm = self.job_manager
+            job_id = self.state.job_id
+        if jm is not None and job_id:
+            jm.request_stop(job_id)
+
+
+def make_standby_handler(controller: StandbyController):
+    """Build the HTTP request handler for ``--standby`` mode."""
+
+    class StandbyHandler(BaseHTTPRequestHandler):
+        def _respond(self, code: int, body: Dict[str, Any]) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_json_body(self) -> Optional[Dict[str, Any]]:
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return None
+            if length < 0 or length > 16 * 1024 * 1024:
+                return None
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                snap = controller.state.snapshot()
+                self._respond(200, {
+                    "ok": True,
+                    "status": "ok",
+                    "mode": "standby",
+                    "claimed": controller.claimed,
+                    "job_id": controller.state.job_id or None,
+                    "stage": controller.state.stage or None,
+                    "state": snap["state"],
+                })
+                return
+            if parsed.path == "/status":
+                if not controller.is_authorized(self.headers.get(TOKEN_HEADER)):
+                    self._respond(401, {"error": "unauthorized"})
+                    return
+                qs = parse_qs(parsed.query)
+                try:
+                    since_step = int(qs.get("since_step", ["0"])[0])
+                except ValueError:
+                    since_step = 0
+                self._respond(200, build_status_payload(
+                    controller.state, controller.job_manager, since_step
+                ))
+                return
+            self._respond(404, {"error": "not found"})
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/start":
+                if not controller.check_bootstrap_auth(self.headers.get(BOOTSTRAP_TOKEN_HEADER)):
+                    self._respond(401, {"error": "unauthorized"})
+                    return
+                body = self._read_json_body()
+                if body is None:
+                    self._respond(400, {"error": "invalid JSON body"})
+                    return
+                code, reply = controller.claim_and_start(
+                    body.get("payload"),
+                    body.get("token"),
+                    body.get("env"),
+                )
+                self._respond(code, reply)
+                return
+            if parsed.path == "/stop":
+                if not controller.is_authorized(self.headers.get(TOKEN_HEADER)):
+                    self._respond(401, {"error": "unauthorized"})
+                    return
+                controller.request_stop()
+                logger.info("Stop requested by control plane")
+                self._respond(200, {"ok": True})
+                return
+            self._respond(404, {"error": "not found"})
+
+        def log_message(self, fmt, *args):
+            logger.debug("standby status server: " + fmt, *args)
+
+    return StandbyHandler
+
+
+def start_standby_server(
+    controller: StandbyController,
+    port: int = WORKER_PORT,
+    host: str = "0.0.0.0",
+) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer((host, port), make_standby_handler(controller))
+    thread = threading.Thread(
+        target=server.serve_forever,
+        daemon=True,
+        name="merlina-standby-worker",
+    )
+    thread.start()
+    logger.info("Standby worker server listening on %s:%d", host, port)
+    return server
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
+    parser = argparse.ArgumentParser(description="Merlina remote training worker")
+    parser.add_argument(
+        "--standby",
+        action="store_true",
+        help="Start in standby mode (Witchgrid local_service): serve /health and wait for POST /start",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="HTTP status/control port (defaults to $PORT or 8000)",
+    )
+    args = parser.parse_args(argv)
+
+    # Mark this process as a remote worker so local-training Witchgrid lease
+    # hooks do not attempt to acquire a duplicate reservation.
+    os.environ["MERLINA_REMOTE_WORKER"] = "1"
+
+    standby = args.standby or os.environ.get(MODE_ENV_VAR, "").strip().lower() == "standby"
+    port = args.port if args.port is not None else int(os.environ.get("PORT", str(WORKER_PORT)))
+
+    if standby:
+        controller = StandbyController(
+            bootstrap_token=os.environ.get(BOOTSTRAP_TOKEN_ENV_VAR),
+        )
+        server = start_standby_server(controller, port=port)
+        stop_event = threading.Event()
+
+        def _handle_sig(signum, _frame):
+            logger.info("Standby worker received signal %s; shutting down", signum)
+            controller.request_stop()
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, _handle_sig)
+        signal.signal(signal.SIGINT, _handle_sig)
+        try:
+            while not stop_event.wait(30):
+                pass
+        finally:
+            server.shutdown()
+            server.server_close()
+        return
+
+    payload = decode_job_payload()
+    token = os.environ.get(TOKEN_ENV_VAR, "")
+    if not token:
+        raise RuntimeError(f"{TOKEN_ENV_VAR} is not set — refusing to serve "
+                           "an unauthenticated status endpoint.")
+
+    job_id = payload["job_id"]
+    stage = payload["stage"]
+    if stage not in STAGE_RUNNERS:
+        raise RuntimeError(f"Unknown stage {stage!r}")
+
+    db_path = os.environ.get("MERLINA_WORKER_DB", DEFAULT_DB_PATH)
+    job_manager = JobManager(db_path=db_path)
+    state = WorkerState(job_id, stage)
+    start_status_server(state, job_manager, token, port=port)
+
+    _execute_stage(payload, job_manager, state)
 
     # Stay alive so the control plane can read the terminal state and any
     # error; it terminates the instance when it's done with us.

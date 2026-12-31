@@ -1095,12 +1095,26 @@ def run_training_distributed(
     config_path = os.path.join(tmp_dir, "config.json")
     progress_file = os.path.join(tmp_dir, "progress.jsonl")
     proc = None
+    wg_lease = None
 
     try:
         job_manager.update_job(job_id, status="initializing", progress=0.0)
         send_websocket_update(
             websocket_manager.send_status_update(job_id=job_id, status="initializing", progress=0.0),
             event_loop,
+        )
+
+        # Acquire a leased Witchgrid reservation (no-op when WITCHGRID_URL is
+        # unset or inside a remote Witchgrid worker) so the cluster will not
+        # schedule inference jobs onto this node while training runs.
+        from config import settings as _app_settings
+        from src.witchgrid_lease import acquire_local_training_lease
+        wg_lease = acquire_local_training_lease(
+            _app_settings,
+            job_id,
+            run_dir=tmp_dir,
+            gpu_ids=getattr(config, "gpu_ids", None),
+            reason=f"{getattr(config, 'output_name', job_id)} ({getattr(config, 'training_mode', 'train')})",
         )
 
         # Pull a store: (or MODEL_MIRROR'd) base model once, here, so the DDP
@@ -1260,6 +1274,8 @@ def run_training_distributed(
             # Normal path: monitor_worker already reconciled the DB and removed
             # the run dir, so this is a no-op. It matters when the launch
             # itself failed before a monitor ever ran.
+            if wg_lease is not None:
+                wg_lease.release(run_dir=tmp_dir)
             try:
                 job_manager.update_job(job_id, worker_pid=None)
             except Exception:
@@ -1321,18 +1337,44 @@ def run_training_sync(
         This function handles cleanup of GPU resources in all cases (success,
         failure, or interruption) to prevent OOM errors in subsequent jobs.
     """
+    # Acquire a leased Witchgrid reservation (no-op when WITCHGRID_URL is
+    # unset or inside a remote Witchgrid worker). Acquired before sibling
+    # dispatch so VLM and diffusion local runs are protected too.
+    wg_lease = None
+    try:
+        from config import settings as _app_settings
+        from src.witchgrid_lease import acquire_local_training_lease
+        wg_lease = acquire_local_training_lease(
+            _app_settings,
+            job_id,
+            gpu_ids=getattr(config, "gpu_ids", None),
+            reason=f"{getattr(config, 'output_name', job_id)} ({getattr(config, 'training_mode', 'train')})",
+        )
+    except Exception as lease_err:
+        logger.error(f"Training failed for job {job_id}: {lease_err}")
+        job_manager.update_job(job_id, status="failed", error=str(lease_err))
+        send_websocket_update(
+            websocket_manager.send_error(job_id=job_id, error=str(lease_err)),
+            event_loop,
+        )
+        return
+
     # Dispatch to a parallel runner if this job belongs to a different
     # model family (VLM / diffusion / future engines). The text-mode
     # path below is the default if nothing matches.
     sibling_runner = _resolve_sibling_runner(config)
     if sibling_runner is not None:
-        return sibling_runner(
-            job_id=job_id,
-            config=config,
-            job_manager=job_manager,
-            uploaded_datasets=uploaded_datasets,
-            event_loop=event_loop,
-        )
+        try:
+            return sibling_runner(
+                job_id=job_id,
+                config=config,
+                job_manager=job_manager,
+                uploaded_datasets=uploaded_datasets,
+                event_loop=event_loop,
+            )
+        finally:
+            if wg_lease is not None:
+                wg_lease.release()
 
     # Initialize resources to None for proper cleanup tracking
     model = None
@@ -2137,3 +2179,5 @@ def run_training_sync(
         # Ensure GPU memory is freed even on error
         # This prevents OOM errors in subsequent training jobs
         _cleanup_training_resources(model, trainer)
+        if wg_lease is not None:
+            wg_lease.release()

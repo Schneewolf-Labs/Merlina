@@ -216,6 +216,38 @@ class Settings(BaseSettings):
     tinker_checkpoint_ttl_seconds: Optional[int] = None
 
     # ==========================================
+    # Witchgrid Cluster Integration
+    # ==========================================
+    # Base URL of the Witchgrid control plane (e.g. "http://witchgrid.lan:8765").
+    # When set, local training acquires a leased node/GPU reservation before
+    # loading weights so Witchgrid will not schedule inference onto the node
+    # (critical on unified-memory boxes like DGX Spark). Also enables
+    # remote.provider="witchgrid" for $0/hr cluster training via native
+    # local_services (no Docker).
+    witchgrid_url: Optional[str] = None
+    witchgrid_token: Optional[str] = None
+    # Witchgrid node_id for THIS machine when acquiring local-training leases.
+    # Unset defaults to socket.gethostname().
+    witchgrid_node_id: Optional[str] = None
+    # Evict running inference services on the target node/GPUs when reserving.
+    witchgrid_evict_on_train: bool = True
+    # Reserve the entire node (gpus=null) rather than individual GPUs.
+    # Recommended True on unified-memory nodes (DGX Spark).
+    witchgrid_lease_whole_node: bool = True
+    # When True, refuse to start local training if the Witchgrid reservation
+    # cannot be acquired (conflict or unreachable). When False, log a warning
+    # and continue (conflicts still warn loudly).
+    witchgrid_require_lease: bool = False
+    # Lease TTL in seconds (clamped to Witchgrid's 15..86400s range; renewed
+    # automatically by a background heartbeat thread at ttl/3).
+    witchgrid_lease_ttl_seconds: int = 300
+    # Witchgrid profile & local_services name for provider="witchgrid" runs.
+    witchgrid_worker_profile: str = "merlina-worker"
+    # Optional shared secret sent in X-Merlina-Bootstrap-Token to standby
+    # merlina-worker instances on POST /start.
+    witchgrid_worker_bootstrap_token: Optional[str] = None
+
+    # ==========================================
     # System Configuration
     # ==========================================
     cuda_visible_devices: Optional[str] = None

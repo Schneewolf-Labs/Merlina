@@ -164,6 +164,15 @@ def monitor_worker(
     alive = is_alive or (lambda: pid_alive(pid))
     tail = _ProgressTail(progress_file, job_id, event_loop)
     stop_sent_at: Optional[float] = None
+    wg_lease = None
+
+    if reattached and progress_file:
+        try:
+            from config import settings as _app_settings
+            from src.witchgrid_lease import adopt_persisted_lease
+            wg_lease = adopt_persisted_lease(_app_settings, os.path.dirname(progress_file))
+        except Exception as e:
+            logger.warning(f"Could not adopt Witchgrid lease for reattached job {job_id}: {e}")
 
     logger.info(f"{'Re-attached to' if reattached else 'Monitoring'} training worker for job {job_id} (pid {pid})")
 
@@ -191,6 +200,8 @@ def monitor_worker(
 
     # Worker is gone: pick up its final records, then reconcile the DB.
     tail.drain()
+    if wg_lease is not None:
+        wg_lease.release(run_dir=os.path.dirname(progress_file) if progress_file else None)
     _finalize(job_id, pid, progress_file, job_manager, event_loop,
               returncode() if returncode else None, reattached)
 

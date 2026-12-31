@@ -104,7 +104,8 @@ def check_remote_compatible(config: Any) -> List[str]:
         except RemoteInputError as error:
             problems.append(str(error))
     location = remote_artifact_location(settings)
-    if location is not None and location.tier == "internal":
+    provider_name = getattr(getattr(config, "remote", None), "provider", None)
+    if location is not None and location.tier == "internal" and provider_name != "witchgrid":
         problems.append("ARTIFACT_STORE=internal is LAN-only, so remote workers cannot reach "
                         "it. Remote runs need ARTIFACT_STORE=external (or hf_hub).")
     if any(getattr(src, "source_type", "huggingface") != "huggingface" for src in sources) or overlay_path:
@@ -183,22 +184,40 @@ def build_remote_plan(
     else:
         multi_gpu_parallelism = "model_parallel"
 
-    decision = pick_instance(
-        vram_gb,
-        disk_gb,
-        offers or FALLBACK_GPU_CATALOG,
-        cloud_type=remote.cloud_type,
-        max_cost_per_hr=remote.max_cost_per_hr,
-        gpu_type_id=remote.gpu_type_id,
-        gpu_count=remote.gpu_count,
-        multi_gpu_parallelism=multi_gpu_parallelism,
-    )
+    if remote.provider == "witchgrid":
+        if offers is None:
+            raise RemotePlanError(
+                "Witchgrid provider requires live cluster offers from WITCHGRID_URL; "
+                "could not reach Witchgrid."
+            )
+        if not offers:
+            raise RemotePlanError(
+                "No live, unreserved Witchgrid GPUs declaring the merlina-worker local "
+                "service are currently available."
+            )
+        catalog = offers
+    else:
+        catalog = offers or FALLBACK_GPU_CATALOG
+
+    try:
+        decision = pick_instance(
+            vram_gb,
+            disk_gb,
+            catalog,
+            cloud_type=remote.cloud_type,
+            max_cost_per_hr=remote.max_cost_per_hr,
+            gpu_type_id=remote.gpu_type_id,
+            gpu_count=remote.gpu_count,
+            multi_gpu_parallelism=multi_gpu_parallelism,
+        )
+    except ValueError as e:
+        raise RemotePlanError(str(e)) from e
     if model_specs.is_moe:
         decision.rationale.append(
             f"MoE model: ~{model_specs.total_params_b:.0f}B total / "
             f"~{model_specs.active_params_b:.0f}B active parameters."
         )
-    if not (offers):
+    if not offers and remote.provider != "witchgrid":
         warnings.append(
             "Sized against the static GPU catalog (no live provider offers) — "
             "prices and availability are approximate."

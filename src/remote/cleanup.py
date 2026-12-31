@@ -174,6 +174,24 @@ def _absent_long_enough(lifecycle, label, min_scans, grace_seconds):
     return scans >= min_scans and lifecycle.clock() - first_absent_at >= grace_seconds
 
 
+def _build_provider(provider_factory, name: str, api_key: Optional[str], settings):
+    try:
+        return provider_factory(name, api_key=api_key, settings=settings)
+    except TypeError:
+        return provider_factory(name, api_key=api_key)
+
+
+def _configured_providers(settings, provider_factory):
+    providers = {}
+    runpod_key = getattr(settings, "runpod_api_key", None)
+    if runpod_key:
+        providers["runpod"] = _build_provider(provider_factory, "runpod", runpod_key, settings)
+    witchgrid_url = getattr(settings, "witchgrid_url", None)
+    if witchgrid_url:
+        providers["witchgrid"] = _build_provider(provider_factory, "witchgrid", witchgrid_url, settings)
+    return providers
+
+
 def run_reconciler(job_manager, settings, stop, *, provider_factory=None, lifecycle=None,
                    interval=RECONCILE_INTERVAL_SECONDS):
     """In-process reconciler for the API: a startup pass, then one pass per
@@ -185,8 +203,7 @@ def run_reconciler(job_manager, settings, stop, *, provider_factory=None, lifecy
     reconciler leaves their resources to their controller. Local-only installs
     (no provider key) and idle installs never contact a provider.
     """
-    api_key = getattr(settings, "runpod_api_key", None)
-    if not api_key:
+    if not (getattr(settings, "runpod_api_key", None) or getattr(settings, "witchgrid_url", None)):
         return
     lifecycle = lifecycle or RemoteLifecycle(job_manager.db_path)
     if provider_factory is None:
@@ -197,7 +214,7 @@ def run_reconciler(job_manager, settings, stop, *, provider_factory=None, lifecy
     while True:
         try:
             if lifecycle.outstanding():
-                providers = providers or {"runpod": provider_factory("runpod", api_key=api_key)}
+                providers = providers or _configured_providers(settings, provider_factory)
                 result = reconcile_once(lifecycle, providers, job_manager=job_manager,
                                         stop_grace_seconds=grace)
                 for alert in result["alerts"]:
@@ -219,8 +236,7 @@ def start_reconciler(job_manager, settings, **kwargs):
 
 def reconcile_startup(job_manager, settings, *, provider_factory=None):
     """Best-effort startup pass; local-only installs never contact a provider."""
-    api_key = getattr(settings, "runpod_api_key", None)
-    if not api_key:
+    if not (getattr(settings, "runpod_api_key", None) or getattr(settings, "witchgrid_url", None)):
         return None
     lifecycle = RemoteLifecycle(job_manager.db_path)
     if not lifecycle.attempts():
@@ -228,8 +244,8 @@ def reconcile_startup(job_manager, settings, *, provider_factory=None):
     if provider_factory is None:
         from .providers import get_provider
         provider_factory = get_provider
-    provider = provider_factory("runpod", api_key=api_key)
-    return reconcile_once(lifecycle, {"runpod": provider}, job_manager=job_manager,
+    providers = _configured_providers(settings, provider_factory)
+    return reconcile_once(lifecycle, providers, job_manager=job_manager,
                           stop_grace_seconds=getattr(settings, "remote_stop_grace_minutes", 15) * 60)
 
 
@@ -272,7 +288,9 @@ def main(argv=None):
     from config import settings
     from src.job_manager import JobManager
     from .providers import get_provider
-    providers = {"runpod": get_provider("runpod", api_key=settings.runpod_api_key)}
+    providers = _configured_providers(settings, get_provider)
+    if not providers:
+        providers = {"runpod": get_provider("runpod", api_key=settings.runpod_api_key)}
     while True:
         try:
             result = reconcile_once(lifecycle, providers, job_manager=JobManager(args.db))

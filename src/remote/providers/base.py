@@ -60,20 +60,26 @@ class ComputeProvider(ABC):
         """Public HTTPS URL that reaches ``port`` on the instance, if any."""
 
 
-# Settings attribute holding each provider's API key.
+# Settings attribute holding each provider's credential/endpoint.
 _API_KEY_SETTINGS = {
     "runpod": "runpod_api_key",
     "tinker": "tinker_api_key",
+    "witchgrid": "witchgrid_url",
 }
 
 
 def provider_api_key(settings, name: str) -> Optional[str]:
-    """The configured API key for provider ``name`` (``None`` when unset)."""
+    """The configured credential/endpoint for provider ``name`` (``None`` when unset)."""
     attr = _API_KEY_SETTINGS.get(name)
     return getattr(settings, attr, None) if attr else None
 
 
-def get_provider(name: str, *, api_key: Optional[str] = None) -> ComputeProvider:
+def get_provider(
+    name: str,
+    *,
+    api_key: Optional[str] = None,
+    settings=None,
+) -> ComputeProvider:
     """Factory for providers by name."""
     if name == "runpod":
         from .runpod import RunPodProvider
@@ -88,4 +94,27 @@ def get_provider(name: str, *, api_key: Optional[str] = None) -> ComputeProvider
         # live path checks for TINKER_API_KEY before any API call.
         from .tinker import TinkerProvider
         return TinkerProvider(api_key)
-    raise ProviderError(f"Unknown compute provider: {name!r} (supported: runpod, tinker)")
+    if name == "witchgrid":
+        from .witchgrid import WitchgridProvider
+        cfg = settings
+        if cfg is None:
+            from config import settings as _default_settings
+            cfg = _default_settings
+        base_url = api_key or getattr(cfg, "witchgrid_url", None)
+        if not base_url:
+            raise ProviderError(
+                "Witchgrid provider requires WITCHGRID_URL in .env "
+                "(e.g. http://witchgrid.lan:8765)."
+            )
+        return WitchgridProvider(
+            base_url,
+            token=getattr(cfg, "witchgrid_token", None),
+            worker_profile=getattr(cfg, "witchgrid_worker_profile", "merlina-worker"),
+            evict_on_train=bool(getattr(cfg, "witchgrid_evict_on_train", True)),
+            lease_whole_node=bool(getattr(cfg, "witchgrid_lease_whole_node", True)),
+            lease_ttl_seconds=int(getattr(cfg, "witchgrid_lease_ttl_seconds", 300) or 300),
+            bootstrap_token=getattr(cfg, "witchgrid_worker_bootstrap_token", None),
+        )
+    raise ProviderError(
+        f"Unknown compute provider: {name!r} (supported: runpod, tinker, witchgrid)"
+    )

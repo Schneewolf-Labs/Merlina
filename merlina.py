@@ -545,11 +545,12 @@ class RemoteComputeConfig(BaseModel):
     Live Tinker runs also need a cost cap (``max_cost_usd`` or the server's
     TINKER_MAX_COST_USD) and send the tokenized dataset to Thinking Machines.
     """
-    enabled: bool = Field(False, description="Run this job on remote rented compute")
-    provider: Literal["runpod", "tinker"] = Field(
+    enabled: bool = Field(False, description="Run this job on remote rented compute or a Witchgrid cluster")
+    provider: Literal["runpod", "tinker", "witchgrid"] = Field(
         "runpod",
-        description="Compute provider: 'runpod' (rented GPU instances) or 'tinker' "
-                    "(hosted LoRA API; SFT/DPO only, dry-run unless TINKER_LIVE_ENABLED)"
+        description="Compute provider: 'runpod' (rented GPU instances), 'tinker' "
+                    "(hosted LoRA API; SFT/DPO only, dry-run unless TINKER_LIVE_ENABLED), "
+                    "or 'witchgrid' (self-hosted Witchgrid lab cluster via native local_services)"
     )
     gpu_type_id: Optional[str] = Field(
         None,
@@ -1666,7 +1667,7 @@ async def list_remote_gpu_offers(provider: str = "runpod"):
     from src.remote.providers import ProviderError, get_provider, provider_api_key
 
     try:
-        prov = get_provider(provider, api_key=provider_api_key(settings, provider))
+        prov = get_provider(provider, api_key=provider_api_key(settings, provider), settings=settings)
         offers = await asyncio.to_thread(prov.list_gpu_offers)
         return {"provider": provider, "offers": [asdict(o) for o in offers]}
     except ProviderError as e:
@@ -1692,7 +1693,7 @@ async def preview_remote_plan(
     static catalog (prices approximate).
     """
     from src.remote.plan import RemotePlanError, build_remote_plan
-    from src.remote.providers import ProviderError, get_provider
+    from src.remote.providers import ProviderError, get_provider, provider_api_key
 
     if not (config.remote and config.remote.enabled):
         raise HTTPException(
@@ -1724,9 +1725,10 @@ async def preview_remote_plan(
                             detail="preview_rows is only supported for remote.provider='tinker'.")
 
     offers = None
-    if settings.runpod_api_key:
+    cred = provider_api_key(settings, config.remote.provider)
+    if cred:
         try:
-            prov = get_provider(config.remote.provider, api_key=settings.runpod_api_key)
+            prov = get_provider(config.remote.provider, api_key=cred, settings=settings)
             offers = await asyncio.to_thread(prov.list_gpu_offers)
         except ProviderError as e:
             logger.warning(f"Could not fetch live GPU offers for plan preview: {e}")
@@ -1754,12 +1756,13 @@ _PROCESS_STARTED_AT = datetime.now().timestamp()   # older sessions have no live
 
 
 async def _live_gpu_offers(provider_name: str):
-    """Live provider offers when a key is configured; None falls back to the static catalog."""
-    if not settings.runpod_api_key:
+    """Live provider offers when credentials are configured; None falls back to the static catalog."""
+    from src.remote.providers import ProviderError, get_provider, provider_api_key
+    cred = provider_api_key(settings, provider_name)
+    if not cred:
         return None
-    from src.remote.providers import ProviderError, get_provider
     try:
-        prov = get_provider(provider_name, api_key=settings.runpod_api_key)
+        prov = get_provider(provider_name, api_key=cred, settings=settings)
         return await asyncio.to_thread(prov.list_gpu_offers)
     except ProviderError as e:
         logger.warning(f"Could not fetch live GPU offers: {e}")

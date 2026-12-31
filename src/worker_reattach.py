@@ -95,6 +95,15 @@ def reattach_orphaned_workers(job_manager: Any, event_loop=None) -> dict:
             reattached.append(job.job_id)
             continue
 
+        progress_file = getattr(job, "progress_file", None)
+        if progress_file:
+            try:
+                from config import settings as _app_settings
+                from src.witchgrid_lease import release_persisted_lease
+                release_persisted_lease(_app_settings, os.path.dirname(progress_file))
+            except Exception:
+                logger.debug(f"Could not release persisted Witchgrid lease for orphaned job {job.job_id}")
+
         try:
             job_manager.update_job(
                 job.job_id,

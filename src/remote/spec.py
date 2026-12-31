@@ -25,9 +25,11 @@ class GpuOffer:
     def price_per_hr(self, cloud_type: str = "secure") -> Optional[float]:
         # No fallback to the other cloud's price: a GPU with no secure price isn't sold on
         # secure cloud, and borrowing the community price let sizing pick an instance that
-        # provisioning could never get.
+        # provisioning could never get. Zero is a valid price ($0/hr for owned lab hardware).
         price = self.price_per_hr_community if cloud_type == "community" else self.price_per_hr_secure
-        return price or None
+        if price is None or price < 0:
+            return None
+        return price
 
 
 @dataclass

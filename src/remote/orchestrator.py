@@ -35,7 +35,7 @@ from src.websocket_manager import websocket_manager
 from .artifacts import ArtifactStore, artifact_worker_env, store_for_job
 from .lifecycle import RemoteLifecycle, RemoteAlreadyClaimed, RemoteLeaseLost, terminate_confirmed
 from .plan import build_remote_plan
-from .providers import ComputeProvider, ProviderError, ProvisionRejected, get_provider
+from .providers import ComputeProvider, ProviderError, ProvisionRejected, get_provider, provider_api_key
 from .spec import InstanceSpec, RemotePlan, StagePlan
 from .worker_client import (
     SERVE_PORT,
@@ -123,13 +123,16 @@ def run_training_remote(
         if provider is None:
             provider = get_provider(
                 remote_cfg.provider,
-                api_key=getattr(settings, "runpod_api_key", None),
+                api_key=provider_api_key(settings, remote_cfg.provider),
+                settings=settings,
             )
 
         offers = None
         try:
             offers = provider.list_gpu_offers()
         except ProviderError as e:
+            if remote_cfg.provider == "witchgrid":
+                raise
             logger.warning("Could not fetch live GPU offers (%s); using static catalog", e)
 
         plan = build_remote_plan(config, offers=offers, job_id=job_id)
@@ -727,7 +730,11 @@ def run_inference_remote(
 
     try:
         if provider is None:
-            provider = get_provider(request.provider, api_key=getattr(settings, "runpod_api_key", None))
+            provider = get_provider(
+                request.provider,
+                api_key=provider_api_key(settings, request.provider),
+                settings=settings,
+            )
         if plan is None:
             offers = None
             try:

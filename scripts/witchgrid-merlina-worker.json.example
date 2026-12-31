@@ -1,0 +1,29 @@
+{
+  "_comment": "Copy to ~/.witchgrid/local-services/merlina-worker.json on each GPU node, update paths, and run: chmod 755 ~/.witchgrid/local-services && chmod 644 ~/.witchgrid/local-services/merlina-worker.json",
+  "name": "merlina-worker",
+  "description": "Merlina standby remote training worker (native Python venv, no Docker)",
+  "argv": [
+    "/path/to/Merlina/.venv/bin/python",
+    "-m",
+    "src.remote.worker_entry",
+    "--standby",
+    "--port",
+    "{port}"
+  ],
+  "cwd": "/path/to/Merlina",
+  "port": 18400,
+  "health_path": "/health",
+  "vram_mb": 1024,
+  "startup_timeout_s": 60,
+  "env": {
+    "PYTHONUNBUFFERED": "1",
+    "MERLINA_WORKER_MODE": "standby"
+  },
+  "inherit_env": [
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    "TRANSFORMERS_CACHE",
+    "CUDA_HOME",
+    "MERLINA_WORKER_BOOTSTRAP_TOKEN"
+  ]
+}
