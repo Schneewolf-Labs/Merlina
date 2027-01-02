@@ -174,7 +174,7 @@ def _absent_long_enough(lifecycle, label, min_scans, grace_seconds):
     return scans >= min_scans and lifecycle.clock() - first_absent_at >= grace_seconds
 
 
-def _build_provider(provider_factory, name: str, api_key: Optional[str], settings):
+def _build_provider(provider_factory, name: str, api_key: str | None, settings):
     try:
         return provider_factory(name, api_key=api_key, settings=settings)
     except TypeError:
